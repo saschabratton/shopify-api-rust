@@ -66,7 +66,7 @@
 //! - `ShopifyAPI::Auth::TokenExchange.migrate_to_expiring_token`
 
 use super::token_exchange::RequestedTokenType;
-use super::token_request::{access_token_url, request_access_token, TokenRequestError};
+use super::token_request::{request_access_token, TokenRequestError};
 use crate::auth::oauth::OAuthError;
 use crate::auth::Session;
 use crate::config::{ShopDomain, ShopifyConfig};
@@ -147,7 +147,7 @@ pub async fn refresh_access_token(
     };
 
     // Request the access token
-    let token_response = request_access_token(&access_token_url(shop), &request_body)
+    let token_response = request_access_token(config, shop, &request_body)
         .await
         .map_err(token_refresh_failed)?;
 
@@ -219,7 +219,7 @@ pub async fn migrate_to_expiring_token(
     };
 
     // Request the access token
-    let token_response = request_access_token(&access_token_url(shop), &request_body)
+    let token_response = request_access_token(config, shop, &request_body)
         .await
         .map_err(token_refresh_failed)?;
 

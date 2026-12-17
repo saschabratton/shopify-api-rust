@@ -32,7 +32,7 @@
 
 use crate::auth::oauth::error::OAuthError;
 use crate::auth::oauth::hmac::{constant_time_compare, validate_hmac};
-use crate::auth::oauth::token_request::{access_token_url, request_access_token};
+use crate::auth::oauth::token_request::request_access_token;
 use crate::auth::oauth::AuthQuery;
 use crate::auth::Session;
 use crate::config::{ShopDomain, ShopifyConfig};
@@ -133,7 +133,7 @@ pub async fn validate_auth_callback(
         code: &auth_query.code,
     };
 
-    let token_response = request_access_token(&access_token_url(&shop), &request_body)
+    let token_response = request_access_token(config, &shop, &request_body)
         .await
         .map_err(|e| OAuthError::TokenExchangeFailed {
             status: e.status,

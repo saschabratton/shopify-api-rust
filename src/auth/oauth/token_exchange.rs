@@ -64,9 +64,7 @@
 //! - File: `lib/shopify_sdk/auth/token_exchange.rb`
 
 use crate::auth::oauth::jwt_payload::JwtPayload;
-use crate::auth::oauth::token_request::{
-    access_token_url, request_access_token, TokenRequestError,
-};
+use crate::auth::oauth::token_request::{request_access_token, TokenRequestError};
 use crate::auth::oauth::OAuthError;
 use crate::auth::Session;
 use crate::config::{ShopDomain, ShopifyConfig};
@@ -256,7 +254,7 @@ async fn exchange_token(
         requested_token_type: requested_token_type.as_urn(),
     };
 
-    let token_response = request_access_token(&access_token_url(&token_shop), &request_body)
+    let token_response = request_access_token(config, &token_shop, &request_body)
         .await
         .map_err(token_exchange_failed)?;
 

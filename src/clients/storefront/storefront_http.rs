@@ -10,7 +10,7 @@ use crate::clients::http_client::RETRY_WAIT_TIME;
 use crate::clients::http_request::HttpRequest;
 use crate::clients::http_response::HttpResponse;
 use crate::clients::storefront::StorefrontToken;
-use crate::clients::SDK_VERSION;
+use crate::clients::{ShopEndpoint, SDK_VERSION};
 use crate::config::{ApiVersion, ShopDomain, ShopifyConfig};
 
 /// Internal HTTP client for Storefront API requests.
@@ -59,14 +59,8 @@ impl StorefrontHttpClient {
         // Construct base path: /api/{version} (NOT /admin/api/{version})
         let base_path = format!("/api/{api_version}");
 
-        // Determine base URI - use api_host if configured, otherwise shop domain.
-        // Never the app's own `host`: requests carry the storefront token.
-        let api_host = config.and_then(ShopifyConfig::api_host);
-        let default_shop_uri = || format!("https://{}", shop.as_ref());
-        let base_uri = api_host.map_or_else(default_shop_uri, |host| {
-            host.host_name()
-                .map_or_else(default_shop_uri, |host_name| format!("https://{host_name}"))
-        });
+        // Determine base URI - the shop's domain, or api_host if configured
+        let endpoint = ShopEndpoint::new(shop, config);
 
         // Build User-Agent header
         let user_agent_prefix = config
@@ -82,8 +76,8 @@ impl StorefrontHttpClient {
         default_headers.insert("Accept".to_string(), "application/json".to_string());
 
         // Add Host header when using api_host (proxy scenario)
-        if api_host.is_some() {
-            default_headers.insert("Host".to_string(), shop.as_ref().to_string());
+        if let Some(host) = endpoint.host_header {
+            default_headers.insert("Host".to_string(), host);
         }
 
         // Add storefront token header based on token type
@@ -103,7 +97,7 @@ impl StorefrontHttpClient {
 
         Self {
             client,
-            base_uri,
+            base_uri: endpoint.base_uri,
             base_path,
             default_headers,
         }

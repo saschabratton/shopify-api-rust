@@ -9,6 +9,7 @@ use crate::auth::Session;
 use crate::clients::errors::{HttpError, HttpResponseError, MaxHttpRetriesExceededError};
 use crate::clients::http_request::HttpRequest;
 use crate::clients::http_response::{ApiDeprecationInfo, HttpResponse};
+use crate::clients::ShopEndpoint;
 use crate::config::{DeprecationCallback, ShopifyConfig};
 
 /// Fixed retry wait time in seconds (matching Ruby SDK).
@@ -124,14 +125,8 @@ impl HttpClient {
     ) -> Self {
         let base_path = base_path.into();
 
-        // Determine base URI - use api_host if configured, otherwise session.shop.
-        // Never the app's own `host`: requests carry the session's access token.
-        let api_host = config.and_then(ShopifyConfig::api_host);
-        let default_shop_uri = || format!("https://{}", session.shop.as_ref());
-        let base_uri = api_host.map_or_else(default_shop_uri, |host| {
-            host.host_name()
-                .map_or_else(default_shop_uri, |host_name| format!("https://{host_name}"))
-        });
+        // Determine base URI - the shop's domain, or api_host if configured
+        let endpoint = ShopEndpoint::new(&session.shop, config);
 
         // Build User-Agent header
         let user_agent_prefix = config
@@ -147,8 +142,8 @@ impl HttpClient {
         default_headers.insert("Accept".to_string(), "application/json".to_string());
 
         // Add Host header when using api_host (proxy scenario)
-        if api_host.is_some() {
-            default_headers.insert("Host".to_string(), session.shop.as_ref().to_string());
+        if let Some(host) = endpoint.host_header {
+            default_headers.insert("Host".to_string(), host);
         }
 
         // Add access token header if present
@@ -170,7 +165,7 @@ impl HttpClient {
 
         Self {
             client,
-            base_uri,
+            base_uri: endpoint.base_uri,
             base_path,
             default_headers,
             deprecation_callback,

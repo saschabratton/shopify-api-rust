@@ -2,9 +2,16 @@
 //!
 //! Every OAuth flow that obtains an access token (authorization code, token
 //! exchange, client credentials, token refresh and token migration) posts the
-//! app's client secret to `https://{shop}/admin/oauth/access_token`. They all
+//! app's client secret to the shop's `/admin/oauth/access_token`. They all
 //! send that request through [`request_access_token`], so they share one
-//! redirect policy.
+//! redirect policy and one route.
+//!
+//! # Route
+//!
+//! The request goes where the shop's API requests go (see [`ShopEndpoint`]):
+//! the shop's own domain, or the configured
+//! [`api_host`](crate::config::ShopifyConfig::api_host) with the shop's domain
+//! as the `Host` header.
 //!
 //! # Redirects
 //!
@@ -13,10 +20,14 @@
 //! redirect response is returned as an error naming its status and target.
 
 use crate::auth::session::AccessTokenResponse;
-use crate::config::ShopDomain;
-use reqwest::header::LOCATION;
+use crate::clients::ShopEndpoint;
+use crate::config::{ShopDomain, ShopifyConfig};
+use reqwest::header::{HOST, LOCATION};
 use reqwest::redirect::Policy;
 use serde::Serialize;
+
+/// Path of a shop's OAuth access token endpoint.
+const ACCESS_TOKEN_PATH: &str = "/admin/oauth/access_token";
 
 /// A failed request to the access token endpoint.
 ///
@@ -30,14 +41,16 @@ pub(super) struct TokenRequestError {
     pub message: String,
 }
 
-/// Returns the URL of the shop's OAuth access token endpoint.
-pub(super) fn access_token_url(shop: &ShopDomain) -> String {
-    format!("https://{}/admin/oauth/access_token", shop.as_ref())
+/// Returns the URL of the access token endpoint at `endpoint`.
+fn access_token_url(endpoint: &ShopEndpoint) -> String {
+    format!("{}{ACCESS_TOKEN_PATH}", endpoint.base_uri)
 }
 
-/// Posts `body` as JSON to `url` and parses the access token response.
+/// Posts `body` as JSON to `shop`'s access token endpoint and parses the
+/// access token response.
 ///
-/// Redirects are not followed (see the [module documentation](self)).
+/// The request is routed like the shop's API requests and never follows
+/// redirects (see the [module documentation](self)).
 ///
 /// # Errors
 ///
@@ -47,7 +60,29 @@ pub(super) fn access_token_url(shop: &ShopDomain) -> String {
 /// - the response status and body for any other non-success response
 /// - the response status if a success response cannot be parsed
 pub(super) async fn request_access_token<B>(
+    config: &ShopifyConfig,
+    shop: &ShopDomain,
+    body: &B,
+) -> Result<AccessTokenResponse, TokenRequestError>
+where
+    B: Serialize + Sync + ?Sized,
+{
+    let endpoint = ShopEndpoint::new(shop, Some(config));
+    post_token_request(
+        &access_token_url(&endpoint),
+        endpoint.host_header.as_deref(),
+        body,
+    )
+    .await
+}
+
+/// Posts `body` as JSON to `url`, sending `host_header` as the `Host` header
+/// when given, and parses the access token response.
+///
+/// See [`request_access_token`] for the errors.
+async fn post_token_request<B>(
     url: &str,
+    host_header: Option<&str>,
     body: &B,
 ) -> Result<AccessTokenResponse, TokenRequestError>
 where
@@ -61,15 +96,15 @@ where
             message: format!("Failed to build HTTP client: {e}"),
         })?;
 
-    let response = client
-        .post(url)
-        .json(body)
-        .send()
-        .await
-        .map_err(|e| TokenRequestError {
-            status: 0,
-            message: format!("Network error: {e}"),
-        })?;
+    let mut request = client.post(url).json(body);
+    if let Some(host) = host_header {
+        request = request.header(HOST, host);
+    }
+
+    let response = request.send().await.map_err(|e| TokenRequestError {
+        status: 0,
+        message: format!("Network error: {e}"),
+    })?;
 
     let status = response.status();
 
@@ -103,7 +138,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wiremock::matchers::{body_json, method, path};
+    use crate::config::{ApiKey, ApiSecretKey, HostUrl};
+    use wiremock::matchers::{body_json, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     const TOKEN_PATH: &str = "/admin/oauth/access_token";
@@ -116,14 +152,68 @@ mod tests {
         serde_json::json!({ "client_id": "key", "client_secret": "secret" })
     }
 
+    fn config(api_host: Option<&str>) -> ShopifyConfig {
+        let mut builder = ShopifyConfig::builder()
+            .api_key(ApiKey::new("key").unwrap())
+            .api_secret_key(ApiSecretKey::new("secret").unwrap())
+            .host(HostUrl::new("https://myapp.example.com").unwrap());
+        if let Some(api_host) = api_host {
+            builder = builder.api_host(HostUrl::new(api_host).unwrap());
+        }
+        builder.build().unwrap()
+    }
+
     #[test]
     fn test_access_token_url_uses_shop_domain() {
         let shop = ShopDomain::new("my-store").unwrap();
+        let endpoint = ShopEndpoint::new(&shop, Some(&config(None)));
 
         assert_eq!(
-            access_token_url(&shop),
+            access_token_url(&endpoint),
             "https://my-store.myshopify.com/admin/oauth/access_token"
         );
+        assert_eq!(endpoint.host_header, None);
+    }
+
+    #[test]
+    fn test_access_token_url_uses_api_host_with_shop_as_host_header() {
+        let shop = ShopDomain::new("my-store").unwrap();
+        let endpoint =
+            ShopEndpoint::new(&shop, Some(&config(Some("https://shopify-proxy.internal"))));
+
+        assert_eq!(
+            access_token_url(&endpoint),
+            "https://shopify-proxy.internal/admin/oauth/access_token"
+        );
+        assert_eq!(
+            endpoint.host_header.as_deref(),
+            Some("my-store.myshopify.com")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_host_header_is_sent_when_given() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(TOKEN_PATH))
+            .and(header("host", "my-store.myshopify.com"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "shpat_token",
+                "scope": "read_products"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let response = post_token_request(
+            &token_url(&server),
+            Some("my-store.myshopify.com"),
+            &request_body(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(response.access_token, "shpat_token");
     }
 
     #[tokio::test]
@@ -140,7 +230,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let response = request_access_token(&token_url(&server), &request_body())
+        let response = post_token_request(&token_url(&server), None, &request_body())
             .await
             .unwrap();
 
@@ -168,7 +258,7 @@ mod tests {
                 .mount(&server)
                 .await;
 
-            let error = request_access_token(&token_url(&server), &request_body())
+            let error = post_token_request(&token_url(&server), None, &request_body())
                 .await
                 .unwrap_err();
 
@@ -192,7 +282,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let error = request_access_token(&token_url(&server), &request_body())
+        let error = post_token_request(&token_url(&server), None, &request_body())
             .await
             .unwrap_err();
 
@@ -214,7 +304,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let error = request_access_token(&token_url(&server), &request_body())
+        let error = post_token_request(&token_url(&server), None, &request_body())
             .await
             .unwrap_err();
 
@@ -225,8 +315,9 @@ mod tests {
     #[tokio::test]
     async fn test_network_error_has_status_zero() {
         // Nothing listens on port 1.
-        let error = request_access_token(
+        let error = post_token_request(
             "http://127.0.0.1:1/admin/oauth/access_token",
+            None,
             &request_body(),
         )
         .await

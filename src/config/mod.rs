@@ -191,7 +191,7 @@ impl ShopifyConfig {
     /// Returns the app's host URL, if configured.
     ///
     /// This is the public URL of your app, used to build OAuth redirect URIs.
-    /// It is never used as the destination of API requests; see
+    /// It is never used as the destination of requests to Shopify; see
     /// [`api_host`](Self::api_host) for that.
     #[must_use]
     pub const fn host(&self) -> Option<&HostUrl> {
@@ -200,9 +200,9 @@ impl ShopifyConfig {
 
     /// Returns the API host override, if configured.
     ///
-    /// When set, Admin and Storefront API clients send their requests to this
-    /// host instead of the shop's domain. See
-    /// [`ShopifyConfigBuilder::api_host`] for details.
+    /// When set, requests to Shopify (Admin and Storefront API requests and
+    /// OAuth access token requests) go to this host instead of the shop's
+    /// domain. See [`ShopifyConfigBuilder::api_host`] for details.
     #[must_use]
     pub const fn api_host(&self) -> Option<&HostUrl> {
         self.api_host.as_ref()
@@ -371,21 +371,35 @@ impl ShopifyConfigBuilder {
     /// `https://myapp.example.com`). It is used to build OAuth redirect URIs
     /// and is required by [`begin_auth`](crate::auth::oauth::begin_auth).
     ///
-    /// API clients never send requests to this host. To route API requests
-    /// through a proxy, use [`api_host`](Self::api_host).
+    /// Requests to Shopify are never sent to this host. To route them through
+    /// a proxy, use [`api_host`](Self::api_host).
     #[must_use]
     pub fn host(mut self, host: HostUrl) -> Self {
         self.host = Some(host);
         self
     }
 
-    /// Routes Admin and Storefront API requests through another host.
+    /// Routes requests to Shopify through another host.
     ///
-    /// By default, API clients send requests to the shop's own domain
-    /// (`https://{shop}.myshopify.com`). When an API host is set, they send
-    /// them to `https://{api_host}` instead and set the `Host` header to the
-    /// shop's domain, for example to go through a proxy. Requests carry the
-    /// session's access token, so only set this to a host you trust with it.
+    /// By default, the SDK sends requests for a shop to the shop's own domain
+    /// (`https://{shop}.myshopify.com`). When an API host is set, it sends them
+    /// to `https://{api_host}` instead and sets the `Host` header to the shop's
+    /// domain, for example to go through a gateway. This covers Admin and
+    /// Storefront API requests and the OAuth access token requests (callback,
+    /// token exchange, client credentials, refresh and migration).
+    ///
+    /// # Security
+    ///
+    /// Whatever runs at this host sees every request in plain text: access
+    /// tokens, and the API secret key that the access token requests carry.
+    /// The API secret key signs session tokens and webhook HMACs for every
+    /// shop, so a host that has it can forge both. Only set this to a host you
+    /// control.
+    ///
+    /// If you only need outbound traffic to go through a proxy, set the
+    /// `HTTPS_PROXY` environment variable instead. The SDK's HTTP clients use
+    /// it for every request and tunnel TLS through it, so the proxy never sees
+    /// credentials.
     ///
     /// Only the host name of the URL is used, and requests always use `https`.
     ///
