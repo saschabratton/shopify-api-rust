@@ -363,6 +363,14 @@ pub fn verify_hmac(raw_body: &[u8], hmac_header: &str, secret: &str) -> bool {
 /// This function validates the HMAC signature using the config's API secret key,
 /// with automatic fallback to the old API secret key for key rotation support.
 ///
+/// Only the signature is checked: the body is authenticated but never parsed,
+/// so any signed body verifies, including deliveries from subscriptions that
+/// use the XML format. [`WebhookRegistry::process`] also requires the body to
+/// be a JSON object before it invokes a handler. If you process payloads
+/// yourself, validate their shape where you parse them.
+///
+/// [`WebhookRegistry::process`]: crate::webhooks::WebhookRegistry::process
+///
 /// # Arguments
 ///
 /// * `config` - The Shopify configuration containing the API secret key(s)
@@ -725,6 +733,31 @@ mod tests {
         let context = verify_webhook(&config, &request).unwrap();
         assert_eq!(context.topic(), None);
         assert_eq!(context.topic_raw(), "custom/new_event");
+    }
+
+    #[test]
+    fn test_verify_webhook_checks_only_the_signature() {
+        let config = ShopifyConfig::builder()
+            .api_key(ApiKey::new("key").unwrap())
+            .api_secret_key(ApiSecretKey::new("secret").unwrap())
+            .build()
+            .unwrap();
+
+        // XML-format subscriptions and other non-object bodies still verify;
+        // only `WebhookRegistry::process` requires a JSON object.
+        for body in ["<order><id>1</id></order>", "[]", "null", "not json"] {
+            let hmac = compute_signature_base64(body.as_bytes(), "secret");
+            let request = WebhookRequest::new(
+                body.as_bytes().to_vec(),
+                hmac,
+                Some("orders/create".to_string()),
+                None,
+                None,
+                None,
+            );
+
+            assert!(verify_webhook(&config, &request).is_ok(), "body: {body}");
+        }
     }
 
     // ========================================================================
