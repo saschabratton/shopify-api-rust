@@ -64,8 +64,10 @@
 //! - File: `lib/shopify_sdk/auth/token_exchange.rb`
 
 use crate::auth::oauth::jwt_payload::JwtPayload;
+use crate::auth::oauth::token_request::{
+    access_token_url, request_access_token, TokenRequestError,
+};
 use crate::auth::oauth::OAuthError;
-use crate::auth::session::AccessTokenResponse;
 use crate::auth::Session;
 use crate::config::{ShopDomain, ShopifyConfig};
 use serde::{Deserialize, Serialize};
@@ -75,6 +77,10 @@ const TOKEN_EXCHANGE_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:token-
 
 /// Subject token type for ID tokens.
 const ID_TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:id_token";
+
+/// Token exchange error codes meaning Shopify rejected the session token itself.
+const REJECTED_SESSION_TOKEN_ERRORS: [&str; 2] =
+    ["invalid_subject_token", "invalid_identity_session"];
 
 /// Requested token type for token exchange.
 ///
@@ -123,7 +129,7 @@ struct TokenExchangeErrorResponse {
 /// # Arguments
 ///
 /// * `config` - Shopify SDK configuration (must have `is_embedded() == true`)
-/// * `shop` - The shop domain
+/// * `shop` - The shop domain; must be the shop the session token was issued for
 /// * `session_token` - The session token (JWT) from App Bridge
 ///
 /// # Returns
@@ -133,7 +139,9 @@ struct TokenExchangeErrorResponse {
 /// # Errors
 ///
 /// - [`OAuthError::NotEmbeddedApp`] if the config is not for an embedded app
-/// - [`OAuthError::InvalidJwt`] if the session token is invalid
+/// - [`OAuthError::InvalidJwt`] if the session token is invalid, is not an
+///   Admin session token, was issued for a different shop than `shop`, or was
+///   rejected by Shopify
 /// - [`OAuthError::TokenExchangeFailed`] if the token exchange request fails
 ///
 /// # Example
@@ -168,7 +176,7 @@ pub async fn exchange_online_token(
 /// # Arguments
 ///
 /// * `config` - Shopify SDK configuration (must have `is_embedded() == true`)
-/// * `shop` - The shop domain
+/// * `shop` - The shop domain; must be the shop the session token was issued for
 /// * `session_token` - The session token (JWT) from App Bridge
 ///
 /// # Returns
@@ -178,7 +186,9 @@ pub async fn exchange_online_token(
 /// # Errors
 ///
 /// - [`OAuthError::NotEmbeddedApp`] if the config is not for an embedded app
-/// - [`OAuthError::InvalidJwt`] if the session token is invalid
+/// - [`OAuthError::InvalidJwt`] if the session token is invalid, is not an
+///   Admin session token, was issued for a different shop than `shop`, or was
+///   rejected by Shopify
 /// - [`OAuthError::TokenExchangeFailed`] if the token exchange request fails
 ///
 /// # Example
@@ -208,7 +218,8 @@ pub async fn exchange_offline_token(
 ///
 /// This function:
 /// 1. Validates that the app is configured as embedded
-/// 2. Validates the session token (JWT)
+/// 2. Validates the session token (JWT) and that it is an Admin session token
+///    issued for `shop`
 /// 3. Makes the token exchange request to Shopify
 /// 4. Creates a Session from the response
 async fn exchange_token(
@@ -222,12 +233,20 @@ async fn exchange_token(
         return Err(OAuthError::NotEmbeddedApp);
     }
 
-    // Step 2: Validate the session token (JWT)
-    let _jwt_payload = JwtPayload::decode(session_token, config)?;
+    // Step 2: Validate the session token (JWT). The shop comes from its
+    // signed claims, so the token cannot be exchanged on another shop's behalf.
+    let token_shop = JwtPayload::decode(session_token, config)?.admin_shop()?;
+    if token_shop != *shop {
+        return Err(OAuthError::InvalidJwt {
+            reason: format!(
+                "Session token was issued for {}, not {}",
+                token_shop.as_ref(),
+                shop.as_ref()
+            ),
+        });
+    }
 
     // Step 3: Build and send the token exchange request
-    let token_url = format!("https://{}/admin/oauth/access_token", shop.as_ref());
-
     let request_body = TokenExchangeRequest {
         client_id: config.api_key().as_ref(),
         client_secret: config.api_secret_key().as_ref(),
@@ -237,56 +256,38 @@ async fn exchange_token(
         requested_token_type: requested_token_type.as_urn(),
     };
 
-    let client = reqwest::Client::new();
-    let response = client
-        .post(&token_url)
-        .json(&request_body)
-        .send()
+    let token_response = request_access_token(&access_token_url(&token_shop), &request_body)
         .await
-        .map_err(|e| OAuthError::TokenExchangeFailed {
-            status: 0,
-            message: format!("Network error: {e}"),
-        })?;
+        .map_err(token_exchange_failed)?;
 
-    let status = response.status().as_u16();
-
-    // Step 4: Handle error responses
-    if !response.status().is_success() {
-        let error_body = response.text().await.unwrap_or_default();
-
-        // Check for invalid_subject_token error (special case -> InvalidJwt)
-        if status == 400 {
-            if let Ok(error_response) =
-                serde_json::from_str::<TokenExchangeErrorResponse>(&error_body)
-            {
-                if error_response.error.as_deref() == Some("invalid_subject_token") {
-                    return Err(OAuthError::InvalidJwt {
-                        reason: "Session token was rejected by token exchange".to_string(),
-                    });
-                }
-            }
-        }
-
-        return Err(OAuthError::TokenExchangeFailed {
-            status,
-            message: error_body,
-        });
-    }
-
-    // Step 5: Parse the successful response
-    let token_response: AccessTokenResponse =
-        response
-            .json()
-            .await
-            .map_err(|e| OAuthError::TokenExchangeFailed {
-                status,
-                message: format!("Failed to parse token response: {e}"),
-            })?;
-
-    // Step 6: Create and return the session
-    let session = Session::from_access_token_response(shop.clone(), &token_response);
+    // Step 4: Create and return the session
+    let session = Session::from_access_token_response(token_shop, &token_response);
 
     Ok(session)
+}
+
+/// Maps a failed token exchange request into an [`OAuthError`].
+///
+/// A `400` naming one of [`REJECTED_SESSION_TOKEN_ERRORS`] means Shopify
+/// rejected the session token, which maps to [`OAuthError::InvalidJwt`] so
+/// apps can treat it like a token that failed local validation.
+fn token_exchange_failed(error: TokenRequestError) -> OAuthError {
+    let session_token_rejected = error.status == 400
+        && serde_json::from_str::<TokenExchangeErrorResponse>(&error.message)
+            .ok()
+            .and_then(|response| response.error)
+            .is_some_and(|code| REJECTED_SESSION_TOKEN_ERRORS.contains(&code.as_str()));
+
+    if session_token_rejected {
+        OAuthError::InvalidJwt {
+            reason: "Session token was rejected by token exchange".to_string(),
+        }
+    } else {
+        OAuthError::TokenExchangeFailed {
+            status: error.status,
+            message: error.message,
+        }
+    }
 }
 
 // Verify types are Send + Sync at compile time
@@ -298,12 +299,11 @@ const _: fn() = || {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::session::AccessTokenResponse;
     use crate::config::{ApiKey, ApiSecretKey};
     use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
     use serde::Serialize;
     use std::time::{SystemTime, UNIX_EPOCH};
-    use wiremock::matchers::{method, path};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     /// Helper struct for creating test JWTs
     #[derive(Debug, Serialize)]
@@ -344,11 +344,11 @@ mod tests {
             .unwrap()
     }
 
-    fn create_valid_jwt(shop: &str, secret: &str) -> String {
+    fn create_jwt(iss: &str, dest: &str, secret: &str) -> String {
         let now = current_timestamp();
         let claims = TestJwtClaims {
-            iss: format!("https://{shop}/admin"),
-            dest: format!("https://{shop}"),
+            iss: iss.to_string(),
+            dest: dest.to_string(),
             aud: "test-api-key".to_string(),
             sub: Some("12345".to_string()),
             exp: now + 300,
@@ -360,6 +360,14 @@ mod tests {
         let header = Header::new(Algorithm::HS256);
         let key = EncodingKey::from_secret(secret.as_bytes());
         encode(&header, &claims, &key).unwrap()
+    }
+
+    fn create_valid_jwt(shop: &str, secret: &str) -> String {
+        create_jwt(
+            &format!("https://{shop}/admin"),
+            &format!("https://{shop}"),
+            secret,
+        )
     }
 
     #[tokio::test]
@@ -384,56 +392,63 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_successful_offline_token_exchange_returns_correct_session() {
-        let mock_server = MockServer::start().await;
-        let shop_domain = format!("localhost:{}", mock_server.address().port());
-
-        // Create a config and JWT that match
+    async fn test_token_issued_for_another_shop_is_rejected() {
         let secret = "test-secret";
         let config = create_embedded_config(secret);
+        let shop = ShopDomain::new("test-shop").unwrap();
+        let session_token = create_valid_jwt("other-shop.myshopify.com", secret);
 
-        // Create JWT with the mock server's domain
-        let now = current_timestamp();
-        let claims = TestJwtClaims {
-            iss: format!("https://{shop_domain}/admin"),
-            dest: format!("https://{shop_domain}"),
-            aud: "test-api-key".to_string(),
-            sub: None,
-            exp: now + 300,
-            nbf: now - 10,
-            iat: now,
-            jti: "unique-jwt-id".to_string(),
-            sid: Some("session-id".to_string()),
-        };
-        let header = Header::new(Algorithm::HS256);
-        let key = EncodingKey::from_secret(secret.as_bytes());
-        let session_token = encode(&header, &claims, &key).unwrap();
+        for result in [
+            exchange_offline_token(&config, &shop, &session_token).await,
+            exchange_online_token(&config, &shop, &session_token).await,
+        ] {
+            match result {
+                Err(OAuthError::InvalidJwt { reason }) => assert_eq!(
+                    reason,
+                    "Session token was issued for other-shop.myshopify.com, not test-shop.myshopify.com"
+                ),
+                other => panic!("Expected InvalidJwt, got: {other:?}"),
+            }
+        }
+    }
 
-        // Setup mock response
-        Mock::given(method("POST"))
-            .and(path("/admin/oauth/access_token"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "access_token": "offline-access-token",
-                "scope": "read_products,write_orders"
-            })))
-            .mount(&mock_server)
-            .await;
-
-        // Need to create shop domain that points to mock server
-        // This is tricky because ShopDomain validates the format
-        // For this test, we'll verify the request was made correctly
+    #[tokio::test]
+    async fn test_non_admin_session_tokens_are_rejected() {
+        let secret = "test-secret";
+        let config = create_embedded_config(secret);
         let shop = ShopDomain::new("test-shop").unwrap();
 
-        // The actual HTTP request will fail because we can't easily redirect
-        // to the mock server with ShopDomain validation. But we can verify
-        // the logic up to the HTTP call works.
-        let result = exchange_offline_token(&config, &shop, &session_token).await;
+        for (iss, dest) in [
+            (
+                "https://test-shop.myshopify.com",
+                "https://test-shop.myshopify.com",
+            ),
+            (
+                "https://test-shop.myshopify.com/not-admin",
+                "https://test-shop.myshopify.com",
+            ),
+            (
+                "https://other-shop.myshopify.com/admin",
+                "https://test-shop.myshopify.com",
+            ),
+            (
+                "http://test-shop.myshopify.com/admin",
+                "http://test-shop.myshopify.com",
+            ),
+        ] {
+            let session_token = create_jwt(iss, dest, secret);
 
-        // Should fail at HTTP level (can't connect to test-shop.myshopify.com)
-        assert!(matches!(
-            result,
-            Err(OAuthError::TokenExchangeFailed { .. })
-        ));
+            let result = exchange_offline_token(&config, &shop, &session_token).await;
+
+            match result {
+                Err(OAuthError::InvalidJwt { reason }) => {
+                    assert_eq!(reason, "Session token is not an Admin session token");
+                }
+                other => {
+                    panic!("Expected InvalidJwt for iss {iss:?}, dest {dest:?}, got: {other:?}")
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -453,19 +468,47 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn test_http_400_with_invalid_subject_token_maps_to_invalid_jwt() {
-        // We can't easily mock this without controlling the HTTP layer,
-        // but we can verify the error mapping logic exists by checking
-        // the TokenExchangeErrorResponse struct parsing
-        let error_json = r#"{"error": "invalid_subject_token"}"#;
-        let parsed: Result<TokenExchangeErrorResponse, _> = serde_json::from_str(error_json);
-        assert!(parsed.is_ok());
-        let error_response = parsed.unwrap();
-        assert_eq!(
-            error_response.error,
-            Some("invalid_subject_token".to_string())
-        );
+    fn request_error(status: u16, body: &str) -> TokenRequestError {
+        TokenRequestError {
+            status,
+            message: body.to_string(),
+        }
+    }
+
+    #[test]
+    fn test_rejected_session_token_errors_map_to_invalid_jwt() {
+        for code in ["invalid_subject_token", "invalid_identity_session"] {
+            let body = format!(r#"{{"error": "{code}"}}"#);
+
+            let error = token_exchange_failed(request_error(400, &body));
+
+            assert!(
+                matches!(error, OAuthError::InvalidJwt { .. }),
+                "expected {code} to map to InvalidJwt, got: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_other_token_exchange_errors_map_to_token_exchange_failed() {
+        for (status, body) in [
+            (400, r#"{"error": "invalid_request"}"#),
+            (400, "not json"),
+            (401, r#"{"error": "invalid_subject_token"}"#),
+            (500, r#"{"error": "invalid_identity_session"}"#),
+            (0, "Network error: connection refused"),
+        ] {
+            match token_exchange_failed(request_error(status, body)) {
+                OAuthError::TokenExchangeFailed {
+                    status: mapped_status,
+                    message,
+                } => {
+                    assert_eq!(mapped_status, status);
+                    assert_eq!(message, body);
+                }
+                other => panic!("Expected TokenExchangeFailed for {status} {body}, got: {other:?}"),
+            }
+        }
     }
 
     #[tokio::test]

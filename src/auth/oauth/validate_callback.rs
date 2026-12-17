@@ -32,8 +32,8 @@
 
 use crate::auth::oauth::error::OAuthError;
 use crate::auth::oauth::hmac::{constant_time_compare, validate_hmac};
+use crate::auth::oauth::token_request::{access_token_url, request_access_token};
 use crate::auth::oauth::AuthQuery;
-use crate::auth::session::AccessTokenResponse;
 use crate::auth::Session;
 use crate::config::{ShopDomain, ShopifyConfig};
 
@@ -127,47 +127,20 @@ pub async fn validate_auth_callback(
     })?;
 
     // Step 4: Exchange authorization code for access token
-    let token_url = format!("https://{}/admin/oauth/access_token", shop.as_ref());
-
     let request_body = TokenExchangeRequest {
         client_id: config.api_key().as_ref(),
         client_secret: config.api_secret_key().as_ref(),
         code: &auth_query.code,
     };
 
-    // Use reqwest directly since this is an unauthenticated request
-    let client = reqwest::Client::new();
-    let response = client
-        .post(&token_url)
-        .json(&request_body)
-        .send()
+    let token_response = request_access_token(&access_token_url(&shop), &request_body)
         .await
         .map_err(|e| OAuthError::TokenExchangeFailed {
-            status: 0,
-            message: format!("Network error: {e}"),
+            status: e.status,
+            message: e.message,
         })?;
 
-    let status = response.status().as_u16();
-
-    if !response.status().is_success() {
-        let error_body = response.text().await.unwrap_or_default();
-        return Err(OAuthError::TokenExchangeFailed {
-            status,
-            message: error_body,
-        });
-    }
-
-    // Step 5: Parse token response
-    let token_response: AccessTokenResponse =
-        response
-            .json()
-            .await
-            .map_err(|e| OAuthError::TokenExchangeFailed {
-                status,
-                message: format!("Failed to parse token response: {e}"),
-            })?;
-
-    // Step 6: Create and return session
+    // Step 5: Create and return session
     let session = Session::from_access_token_response(shop, &token_response);
 
     Ok(session)

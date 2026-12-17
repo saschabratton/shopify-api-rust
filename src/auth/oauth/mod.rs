@@ -217,6 +217,7 @@ mod jwt_payload;
 mod state;
 mod token_exchange;
 mod token_refresh;
+mod token_request;
 mod validate_callback;
 
 pub use auth_query::AuthQuery;

@@ -219,6 +219,9 @@ pub enum OAuthError {
     /// - Token was signed with a different secret key
     /// - Token's audience (`aud`) claim doesn't match the app's API key
     /// - Token structure is malformed
+    /// - Token is not an Admin session token (for example, one issued to a
+    ///   checkout or customer account extension)
+    /// - Token was issued for a different shop than the one requested
     /// - Shopify rejected the token during token exchange
     ///
     /// # Example

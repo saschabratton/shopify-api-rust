@@ -115,6 +115,7 @@ pub struct ShopifyConfig {
     old_api_secret_key: Option<ApiSecretKey>,
     scopes: AuthScopes,
     host: Option<HostUrl>,
+    api_host: Option<HostUrl>,
     api_version: ApiVersion,
     is_embedded: bool,
     user_agent_prefix: Option<String>,
@@ -129,6 +130,7 @@ impl std::fmt::Debug for ShopifyConfig {
             .field("old_api_secret_key", &self.old_api_secret_key)
             .field("scopes", &self.scopes)
             .field("host", &self.host)
+            .field("api_host", &self.api_host)
             .field("api_version", &self.api_version)
             .field("is_embedded", &self.is_embedded)
             .field("user_agent_prefix", &self.user_agent_prefix)
@@ -186,10 +188,24 @@ impl ShopifyConfig {
         &self.scopes
     }
 
-    /// Returns the host URL, if configured.
+    /// Returns the app's host URL, if configured.
+    ///
+    /// This is the public URL of your app, used to build OAuth redirect URIs.
+    /// It is never used as the destination of API requests; see
+    /// [`api_host`](Self::api_host) for that.
     #[must_use]
     pub const fn host(&self) -> Option<&HostUrl> {
         self.host.as_ref()
+    }
+
+    /// Returns the API host override, if configured.
+    ///
+    /// When set, Admin and Storefront API clients send their requests to this
+    /// host instead of the shop's domain. See
+    /// [`ShopifyConfigBuilder::api_host`] for details.
+    #[must_use]
+    pub const fn api_host(&self) -> Option<&HostUrl> {
+        self.api_host.as_ref()
     }
 
     /// Returns the API version.
@@ -237,6 +253,7 @@ const _: fn() = || {
 /// - `is_embedded`: `true`
 /// - `scopes`: Empty
 /// - `host`: `None`
+/// - `api_host`: `None`
 /// - `user_agent_prefix`: `None`
 /// - `old_api_secret_key`: `None`
 /// - `reject_deprecated_versions`: `false`
@@ -263,6 +280,7 @@ pub struct ShopifyConfigBuilder {
     old_api_secret_key: Option<ApiSecretKey>,
     scopes: Option<AuthScopes>,
     host: Option<HostUrl>,
+    api_host: Option<HostUrl>,
     api_version: Option<ApiVersion>,
     is_embedded: Option<bool>,
     user_agent_prefix: Option<String>,
@@ -278,6 +296,7 @@ impl std::fmt::Debug for ShopifyConfigBuilder {
             .field("old_api_secret_key", &self.old_api_secret_key)
             .field("scopes", &self.scopes)
             .field("host", &self.host)
+            .field("api_host", &self.api_host)
             .field("api_version", &self.api_version)
             .field("is_embedded", &self.is_embedded)
             .field("user_agent_prefix", &self.user_agent_prefix)
@@ -346,10 +365,48 @@ impl ShopifyConfigBuilder {
         self
     }
 
-    /// Sets the host URL.
+    /// Sets the app's host URL.
+    ///
+    /// This is the public URL of your app (for example
+    /// `https://myapp.example.com`). It is used to build OAuth redirect URIs
+    /// and is required by [`begin_auth`](crate::auth::oauth::begin_auth).
+    ///
+    /// API clients never send requests to this host. To route API requests
+    /// through a proxy, use [`api_host`](Self::api_host).
     #[must_use]
     pub fn host(mut self, host: HostUrl) -> Self {
         self.host = Some(host);
+        self
+    }
+
+    /// Routes Admin and Storefront API requests through another host.
+    ///
+    /// By default, API clients send requests to the shop's own domain
+    /// (`https://{shop}.myshopify.com`). When an API host is set, they send
+    /// them to `https://{api_host}` instead and set the `Host` header to the
+    /// shop's domain, for example to go through a proxy. Requests carry the
+    /// session's access token, so only set this to a host you trust with it.
+    ///
+    /// Only the host name of the URL is used, and requests always use `https`.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use shopify_sdk::{ShopifyConfig, ApiKey, ApiSecretKey, HostUrl};
+    ///
+    /// let config = ShopifyConfig::builder()
+    ///     .api_key(ApiKey::new("key").unwrap())
+    ///     .api_secret_key(ApiSecretKey::new("secret").unwrap())
+    ///     .host(HostUrl::new("https://myapp.example.com").unwrap())
+    ///     .api_host(HostUrl::new("https://shopify-proxy.internal").unwrap())
+    ///     .build()
+    ///     .unwrap();
+    ///
+    /// assert_eq!(config.api_host().unwrap().host_name(), Some("shopify-proxy.internal"));
+    /// ```
+    #[must_use]
+    pub fn api_host(mut self, api_host: HostUrl) -> Self {
+        self.api_host = Some(api_host);
         self
     }
 
@@ -484,6 +541,7 @@ impl ShopifyConfigBuilder {
             old_api_secret_key: self.old_api_secret_key,
             scopes: self.scopes.unwrap_or_default(),
             host: self.host,
+            api_host: self.api_host,
             api_version,
             is_embedded: self.is_embedded.unwrap_or(true),
             user_agent_prefix: self.user_agent_prefix,
@@ -534,6 +592,7 @@ mod tests {
         assert!(config.is_embedded());
         assert!(config.scopes().is_empty());
         assert!(config.host().is_none());
+        assert!(config.api_host().is_none());
         assert!(config.user_agent_prefix().is_none());
         assert!(config.old_api_secret_key().is_none());
     }
@@ -564,12 +623,14 @@ mod tests {
     fn test_builder_with_all_optional_fields() {
         let scopes: AuthScopes = "read_products,write_orders".parse().unwrap();
         let host = HostUrl::new("https://myapp.example.com").unwrap();
+        let api_host = HostUrl::new("https://shopify-proxy.internal").unwrap();
 
         let config = ShopifyConfig::builder()
             .api_key(ApiKey::new("key").unwrap())
             .api_secret_key(ApiSecretKey::new("secret").unwrap())
             .scopes(scopes.clone())
             .host(host.clone())
+            .api_host(api_host.clone())
             .api_version(ApiVersion::V2024_10)
             .is_embedded(false)
             .user_agent_prefix("MyApp/1.0")
@@ -579,6 +640,7 @@ mod tests {
         assert_eq!(config.api_version(), &ApiVersion::V2024_10);
         assert!(!config.is_embedded());
         assert_eq!(config.host(), Some(&host));
+        assert_eq!(config.api_host(), Some(&api_host));
         assert_eq!(config.user_agent_prefix(), Some("MyApp/1.0"));
     }
 
