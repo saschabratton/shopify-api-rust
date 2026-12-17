@@ -4,6 +4,7 @@
 //! their contents on construction. Invalid values are rejected with clear error messages.
 
 use crate::error::ConfigError;
+use reqwest::Url;
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 
@@ -225,7 +226,8 @@ impl<'de> Deserialize<'de> for ShopDomain {
 
 /// A validated host URL for the application.
 ///
-/// This newtype validates that the URL has a proper format with a scheme.
+/// This newtype validates that the value is an absolute URL with a scheme and
+/// a host, and no username or password.
 ///
 /// # Example
 ///
@@ -238,10 +240,9 @@ impl<'de> Deserialize<'de> for ShopDomain {
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostUrl {
+    /// The URL as given, without surrounding whitespace.
     url: String,
-    scheme_end: usize,
-    host_start: usize,
-    host_end: usize,
+    parsed: Url,
 }
 
 impl HostUrl {
@@ -249,61 +250,49 @@ impl HostUrl {
     ///
     /// # Errors
     ///
-    /// Returns [`ConfigError::InvalidHostUrl`] if the URL is invalid.
+    /// Returns [`ConfigError::InvalidHostUrl`] if the URL is invalid, has no
+    /// host, or has a username or password.
     pub fn new(url: impl Into<String>) -> Result<Self, ConfigError> {
-        let url = url.into();
-        let url = url.trim().to_string();
+        let url = url.into().trim().to_string();
+        let Ok(mut parsed) = Url::parse(&url) else {
+            return Err(ConfigError::InvalidHostUrl { url });
+        };
 
-        // Find scheme
-        let scheme_end = url
-            .find("://")
-            .ok_or_else(|| ConfigError::InvalidHostUrl { url: url.clone() })?;
-
-        let scheme = &url[..scheme_end];
-        if scheme.is_empty() || !scheme.chars().all(|c| c.is_ascii_alphabetic()) {
-            return Err(ConfigError::InvalidHostUrl { url: url.clone() });
+        // Credentials are rejected rather than dropped, since no request
+        // carries them. The password is masked: the error may be logged.
+        if parsed.password().is_some() {
+            let _ = parsed.set_password(Some("*****"));
+            return Err(ConfigError::InvalidHostUrl { url: parsed.into() });
+        }
+        if !parsed.username().is_empty() || parsed.host_str().map_or(true, str::is_empty) {
+            return Err(ConfigError::InvalidHostUrl { url });
         }
 
-        // Find host
-        let host_start = scheme_end + 3; // Skip "://"
-        if host_start >= url.len() {
-            return Err(ConfigError::InvalidHostUrl { url: url.clone() });
-        }
-
-        // Host ends at port, path, query, or end of string
-        let remainder = &url[host_start..];
-        let host_end = remainder
-            .find([':', '/', '?', '#'])
-            .map_or(url.len(), |i| host_start + i);
-
-        let host = &url[host_start..host_end];
-        if host.is_empty() {
-            return Err(ConfigError::InvalidHostUrl { url: url.clone() });
-        }
-
-        Ok(Self {
-            url,
-            scheme_end,
-            host_start,
-            host_end,
-        })
+        Ok(Self { url, parsed })
     }
 
     /// Returns the URL scheme (e.g., "https").
     #[must_use]
     pub fn scheme(&self) -> &str {
-        &self.url[..self.scheme_end]
+        self.parsed.scheme()
     }
 
     /// Returns the host name portion of the URL.
+    ///
+    /// An IPv6 address is returned in brackets, as written in the URL (for
+    /// example `[::1]`).
     #[must_use]
     pub fn host_name(&self) -> Option<&str> {
-        let host = &self.url[self.host_start..self.host_end];
-        if host.is_empty() {
-            None
-        } else {
-            Some(host)
-        }
+        self.parsed.host_str()
+    }
+
+    /// Returns the host name, followed by the port when the URL has one that
+    /// isn't its scheme's default (for example `gateway.example.com:8443`).
+    pub(crate) fn authority(&self) -> String {
+        let host = self.host_name().unwrap_or_default();
+        self.parsed
+            .port()
+            .map_or_else(|| host.to_string(), |port| format!("{host}:{port}"))
     }
 }
 
@@ -390,6 +379,35 @@ mod tests {
 
         // Invalid scheme
         assert!(HostUrl::new("://example.com").is_err());
+
+        // Invalid port
+        assert!(HostUrl::new("https://example.com:port").is_err());
+    }
+
+    #[test]
+    fn test_host_url_rejects_credentials() {
+        for url in [
+            "https://user:pass@gateway.example.com",
+            "https://user@gateway.example.com",
+            "https://:pass@gateway.example.com",
+        ] {
+            assert!(
+                matches!(HostUrl::new(url), Err(ConfigError::InvalidHostUrl { .. })),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_host_url_error_masks_password() {
+        let error = HostUrl::new("https://user:hunter2@gateway.example.com").unwrap_err();
+        assert!(!error.to_string().contains("hunter2"));
+    }
+
+    #[test]
+    fn test_host_url_host_name_of_ipv6_address() {
+        let url = HostUrl::new("https://[::1]:8443/callback").unwrap();
+        assert_eq!(url.host_name(), Some("[::1]"));
     }
 
     // ShopDomain serialization tests

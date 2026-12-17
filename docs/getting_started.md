@@ -43,8 +43,8 @@ let config = ShopifyConfig::builder()
 |-----------|------|----------|---------|-------------|
 | `api_key` | `ApiKey` | Yes | - | Your app's API key from the Partner Dashboard |
 | `api_secret_key` | `ApiSecretKey` | Yes | - | Your app's API secret key |
-| `host` | `HostUrl` | No | None | Your app's public URL (required for OAuth redirects). Never used as the destination of API requests |
-| `api_host` | `HostUrl` | No | None | Sends Admin and Storefront API requests to this host instead of the shop's domain, for example a proxy. Requests carry access tokens, so only use a host you trust |
+| `host` | `HostUrl` | No | None | Your app's public URL (required for OAuth redirects). Never used as the destination of requests to Shopify |
+| `api_host` | `HostUrl` | No | None | Sends requests to Shopify (API and OAuth access token requests) to this host instead of the shop's domain, for example a gateway. Only its host name and port are used, always over HTTPS and HTTP/1.1, with the shop's domain as the `Host` header. It sees access tokens and your API secret key, so only use a host you control. For a plain outbound proxy, set `HTTPS_PROXY` instead |
 | `scopes` | `AuthScopes` | No | Empty | OAuth scopes your app requires |
 | `api_version` | `ApiVersion` | No | Latest | Shopify API version to use |
 | `is_embedded` | `bool` | No | `true` | Whether your app is embedded in Shopify Admin |

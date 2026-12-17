@@ -58,7 +58,7 @@
 //! This implementation matches the Ruby SDK's `ShopifyAPI::Auth::ClientCredentials`:
 //! - File: `lib/shopify_sdk/auth/client_credentials.rb`
 
-use crate::auth::oauth::token_request::{access_token_url, request_access_token};
+use crate::auth::oauth::token_request::request_access_token;
 use crate::auth::oauth::OAuthError;
 use crate::auth::Session;
 use crate::config::{ShopDomain, ShopifyConfig};
@@ -124,7 +124,7 @@ pub async fn exchange_client_credentials(
     };
 
     // Step 3: Request the access token
-    let token_response = request_access_token(&access_token_url(shop), &request_body)
+    let token_response = request_access_token(config, shop, &request_body)
         .await
         .map_err(|e| OAuthError::ClientCredentialsFailed {
             status: e.status,

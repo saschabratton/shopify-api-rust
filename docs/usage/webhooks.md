@@ -247,7 +247,7 @@ Always verify incoming webhooks using HMAC signatures.
 
 ### High-Level Verification
 
-Use `verify_webhook` for complete verification with key rotation support:
+Use `verify_webhook` to verify the signature, with key rotation support:
 
 ```rust
 use shopify_sdk::webhooks::{WebhookRequest, verify_webhook};
@@ -282,6 +282,8 @@ match verify_webhook(&config, &request) {
     }
 }
 ```
+
+`verify_webhook` checks only the signature and does not parse the body, so deliveries from XML-format subscriptions verify too. `WebhookRegistry::process` goes further: it rejects a body that is not a JSON object before calling a handler. If you parse the body yourself, validate its shape there.
 
 ### Low-Level Verification
 
@@ -339,7 +341,9 @@ if result.success {
 
    match verify_webhook(&config, &request) {
        Ok(context) => {
-           // Queue for async processing
+           // Queue for async processing. The body is authenticated but not
+           // parsed yet: the worker should reject anything that is not the
+           // JSON object it expects.
            job_queue.enqueue(WebhookJob {
                context,
                payload: body.clone(),

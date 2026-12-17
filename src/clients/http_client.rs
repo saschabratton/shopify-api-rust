@@ -9,6 +9,7 @@ use crate::auth::Session;
 use crate::clients::errors::{HttpError, HttpResponseError, MaxHttpRetriesExceededError};
 use crate::clients::http_request::HttpRequest;
 use crate::clients::http_response::{ApiDeprecationInfo, HttpResponse};
+use crate::clients::ShopEndpoint;
 use crate::config::{DeprecationCallback, ShopifyConfig};
 
 /// Fixed retry wait time in seconds (matching Ruby SDK).
@@ -124,14 +125,8 @@ impl HttpClient {
     ) -> Self {
         let base_path = base_path.into();
 
-        // Determine base URI - use api_host if configured, otherwise session.shop.
-        // Never the app's own `host`: requests carry the session's access token.
-        let api_host = config.and_then(ShopifyConfig::api_host);
-        let default_shop_uri = || format!("https://{}", session.shop.as_ref());
-        let base_uri = api_host.map_or_else(default_shop_uri, |host| {
-            host.host_name()
-                .map_or_else(default_shop_uri, |host_name| format!("https://{host_name}"))
-        });
+        // Determine base URI - the shop's domain, or api_host if configured
+        let endpoint = ShopEndpoint::new(&session.shop, config);
 
         // Build User-Agent header
         let user_agent_prefix = config
@@ -147,8 +142,8 @@ impl HttpClient {
         default_headers.insert("Accept".to_string(), "application/json".to_string());
 
         // Add Host header when using api_host (proxy scenario)
-        if api_host.is_some() {
-            default_headers.insert("Host".to_string(), session.shop.as_ref().to_string());
+        if let Some(host) = &endpoint.host_header {
+            default_headers.insert("Host".to_string(), host.clone());
         }
 
         // Add access token header if present
@@ -159,8 +154,9 @@ impl HttpClient {
             );
         }
 
-        // Create reqwest client
-        let client = reqwest::Client::builder()
+        // Create reqwest client (HTTP/1.1 only when using api_host)
+        let client = endpoint
+            .client_builder()
             .use_rustls_tls()
             .build()
             .expect("Failed to create HTTP client");
@@ -170,7 +166,7 @@ impl HttpClient {
 
         Self {
             client,
-            base_uri,
+            base_uri: endpoint.base_uri,
             base_path,
             default_headers,
             deprecation_callback,
@@ -416,6 +412,7 @@ impl HttpClient {
 mod tests {
     use super::*;
     use crate::auth::AuthScopes;
+    use crate::clients::test_support::{capture_client_hello, offers_alpn};
     use crate::config::{ApiKey, ApiSecretKey, HostUrl, ShopDomain};
 
     fn create_test_session() -> Session {
@@ -535,16 +532,20 @@ mod tests {
         assert!(client.default_headers().get("Host").is_none());
     }
 
-    #[test]
-    fn test_api_host_overrides_base_uri_and_sets_host_header() {
-        let session = create_test_session();
-        let config = ShopifyConfig::builder()
+    fn create_api_host_config() -> ShopifyConfig {
+        ShopifyConfig::builder()
             .api_key(ApiKey::new("test-key").unwrap())
             .api_secret_key(ApiSecretKey::new("test-secret").unwrap())
             .host(HostUrl::new("https://myapp.example.com").unwrap())
             .api_host(HostUrl::new("https://shopify-proxy.internal").unwrap())
             .build()
-            .unwrap();
+            .unwrap()
+    }
+
+    #[test]
+    fn test_api_host_overrides_base_uri_and_sets_host_header() {
+        let session = create_test_session();
+        let config = create_api_host_config();
 
         let client = HttpClient::new("/admin/api/2024-10", &session, Some(&config));
 
@@ -553,5 +554,16 @@ mod tests {
             client.default_headers().get("Host"),
             Some(&"test-shop.myshopify.com".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn test_api_host_requests_only_offer_http1() {
+        let session = create_test_session();
+        let config = create_api_host_config();
+        let client = HttpClient::new("/admin/api/2024-10", &session, Some(&config));
+
+        let client_hello = capture_client_hello(|url| client.client.get(url).send()).await;
+
+        assert!(offers_alpn(&client_hello, &["http/1.1"]));
     }
 }

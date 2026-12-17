@@ -344,7 +344,7 @@ The SDK includes several security features:
 - **Constant-Time Comparison** - Prevents timing attacks on sensitive comparisons
 - **Key Rotation** - Configure `old_api_secret_key` for seamless key rotation
 - **JWT Validation** - Session tokens are validated before exchange, including that they are Admin session tokens for the requested shop
-- **No Redirects for Credentials** - Requests that carry your API secret key never follow redirects, so a redirect cannot forward the secret to another host
+- **No Redirects for Credentials** - Requests that carry your API secret key never follow redirects, so a redirect cannot forward the secret to another host. They go to the shop, or to `api_host` if you set one, and never to your app's `host`
 
 ```rust
 // Key rotation example

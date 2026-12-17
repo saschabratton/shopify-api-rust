@@ -57,6 +57,7 @@
 //! The default `tries` is 1, meaning no automatic retries. Configure via
 //! [`HttpRequest::builder`] with `.tries(n)` to enable retries.
 
+mod endpoint;
 mod errors;
 pub mod graphql;
 mod http_client;
@@ -65,6 +66,9 @@ mod http_response;
 pub mod rest;
 pub mod storefront;
 
+#[cfg(test)]
+pub(crate) use endpoint::test_support;
+pub(crate) use endpoint::ShopEndpoint;
 pub use errors::{
     HttpError, HttpResponseError, InvalidHttpRequestError, MaxHttpRetriesExceededError,
 };
