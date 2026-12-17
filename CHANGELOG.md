@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.1](https://github.com/saschabratton/shopify-api-rust/compare/v2.2.0...v2.2.1) - 2026-12-17
+
+### Fixed
+
+- route token requests through api_host ([#6](https://github.com/saschabratton/shopify-api-rust/pull/6))
+- harden token, webhook and API host handling ([#4](https://github.com/saschabratton/shopify-api-rust/pull/4))
+
 ## [2.2.0](https://github.com/saschabratton/shopify-api-rust/compare/v2.1.0...v2.2.0) - 2026-10-08
 
 ### Added
