@@ -66,6 +66,8 @@ mod http_response;
 pub mod rest;
 pub mod storefront;
 
+#[cfg(test)]
+pub(crate) use endpoint::test_support;
 pub(crate) use endpoint::ShopEndpoint;
 pub use errors::{
     HttpError, HttpResponseError, InvalidHttpRequestError, MaxHttpRetriesExceededError,

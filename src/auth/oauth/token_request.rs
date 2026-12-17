@@ -10,8 +10,8 @@
 //!
 //! The request goes where the shop's API requests go (see [`ShopEndpoint`]):
 //! the shop's own domain, or the configured
-//! [`api_host`](crate::config::ShopifyConfig::api_host) with the shop's domain
-//! as the `Host` header.
+//! [`api_host`](crate::config::ShopifyConfig::api_host) over HTTP/1.1 with the
+//! shop's domain as the `Host` header.
 //!
 //! # Redirects
 //!
@@ -67,28 +67,22 @@ pub(super) async fn request_access_token<B>(
 where
     B: Serialize + Sync + ?Sized,
 {
-    let endpoint = ShopEndpoint::new(shop, Some(config));
-    post_token_request(
-        &access_token_url(&endpoint),
-        endpoint.host_header.as_deref(),
-        body,
-    )
-    .await
+    post_token_request(&ShopEndpoint::new(shop, Some(config)), body).await
 }
 
-/// Posts `body` as JSON to `url`, sending `host_header` as the `Host` header
-/// when given, and parses the access token response.
+/// Posts `body` as JSON to the access token endpoint at `endpoint` and parses
+/// the access token response.
 ///
 /// See [`request_access_token`] for the errors.
 async fn post_token_request<B>(
-    url: &str,
-    host_header: Option<&str>,
+    endpoint: &ShopEndpoint,
     body: &B,
 ) -> Result<AccessTokenResponse, TokenRequestError>
 where
     B: Serialize + Sync + ?Sized,
 {
-    let client = reqwest::Client::builder()
+    let client = endpoint
+        .client_builder()
         .redirect(Policy::none())
         .build()
         .map_err(|e| TokenRequestError {
@@ -96,8 +90,8 @@ where
             message: format!("Failed to build HTTP client: {e}"),
         })?;
 
-    let mut request = client.post(url).json(body);
-    if let Some(host) = host_header {
+    let mut request = client.post(access_token_url(endpoint)).json(body);
+    if let Some(host) = &endpoint.host_header {
         request = request.header(HOST, host);
     }
 
@@ -138,14 +132,18 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clients::test_support::{capture_client_hello, offers_alpn};
     use crate::config::{ApiKey, ApiSecretKey, HostUrl};
     use wiremock::matchers::{body_json, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     const TOKEN_PATH: &str = "/admin/oauth/access_token";
 
-    fn token_url(server: &MockServer) -> String {
-        format!("{}{TOKEN_PATH}", server.uri())
+    fn endpoint(base_uri: impl Into<String>, host_header: Option<&str>) -> ShopEndpoint {
+        ShopEndpoint {
+            base_uri: base_uri.into(),
+            host_header: host_header.map(str::to_string),
+        }
     }
 
     fn request_body() -> serde_json::Value {
@@ -206,14 +204,27 @@ mod tests {
             .await;
 
         let response = post_token_request(
-            &token_url(&server),
-            Some("my-store.myshopify.com"),
+            &endpoint(server.uri(), Some("my-store.myshopify.com")),
             &request_body(),
         )
         .await
         .unwrap();
 
         assert_eq!(response.access_token, "shpat_token");
+    }
+
+    #[tokio::test]
+    async fn test_host_header_requests_only_offer_http1() {
+        let client_hello = capture_client_hello(|url| async move {
+            post_token_request(
+                &endpoint(url, Some("my-store.myshopify.com")),
+                &request_body(),
+            )
+            .await
+        })
+        .await;
+
+        assert!(offers_alpn(&client_hello, &["http/1.1"]));
     }
 
     #[tokio::test]
@@ -230,7 +241,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let response = post_token_request(&token_url(&server), None, &request_body())
+        let response = post_token_request(&endpoint(server.uri(), None), &request_body())
             .await
             .unwrap();
 
@@ -258,7 +269,7 @@ mod tests {
                 .mount(&server)
                 .await;
 
-            let error = post_token_request(&token_url(&server), None, &request_body())
+            let error = post_token_request(&endpoint(server.uri(), None), &request_body())
                 .await
                 .unwrap_err();
 
@@ -282,7 +293,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let error = post_token_request(&token_url(&server), None, &request_body())
+        let error = post_token_request(&endpoint(server.uri(), None), &request_body())
             .await
             .unwrap_err();
 
@@ -304,7 +315,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let error = post_token_request(&token_url(&server), None, &request_body())
+        let error = post_token_request(&endpoint(server.uri(), None), &request_body())
             .await
             .unwrap_err();
 
@@ -315,13 +326,9 @@ mod tests {
     #[tokio::test]
     async fn test_network_error_has_status_zero() {
         // Nothing listens on port 1.
-        let error = post_token_request(
-            "http://127.0.0.1:1/admin/oauth/access_token",
-            None,
-            &request_body(),
-        )
-        .await
-        .unwrap_err();
+        let error = post_token_request(&endpoint("http://127.0.0.1:1", None), &request_body())
+            .await
+            .unwrap_err();
 
         assert_eq!(error.status, 0);
         assert!(error.message.starts_with("Network error"));

@@ -404,6 +404,9 @@ impl ShopifyConfigBuilder {
     /// Only the host name and port of the URL are used, and requests always use
     /// `https`: `http://gateway.internal:8080` sends them to
     /// `https://gateway.internal:8080`.
+    /// They use HTTP/1.1, where the `Host` header names the shop. (Over
+    /// HTTP/2, the `:authority` pseudo-header would name the API host and
+    /// override it.)
     ///
     /// # Example
     ///
