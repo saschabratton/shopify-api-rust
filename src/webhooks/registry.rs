@@ -291,7 +291,7 @@ impl WebhookRegistry {
     ///
     /// 1. Verify the webhook signature using [`verify_webhook`]
     /// 2. Look up the handler by topic
-    /// 3. Parse the request body as JSON
+    /// 3. Parse the request body as a JSON object
     /// 4. Invoke the handler with the context and payload
     ///
     /// # Arguments
@@ -303,7 +303,7 @@ impl WebhookRegistry {
     ///
     /// Returns `WebhookError::InvalidHmac` if signature verification fails.
     /// Returns `WebhookError::NoHandlerForTopic` if no handler is registered for the topic.
-    /// Returns `WebhookError::PayloadParseError` if the body cannot be parsed as JSON.
+    /// Returns `WebhookError::PayloadParseError` if the body is not a JSON object.
     /// Returns any error returned by the handler.
     ///
     /// # Example
@@ -335,12 +335,19 @@ impl WebhookRegistry {
             topic: context.topic_raw().to_string(),
         })?;
 
-        // Step 3: Parse request body as JSON
+        // Step 3: Parse request body as a JSON object. Every webhook payload is
+        // one, so a signed body that is not (an array, a string, `null`) was
+        // not a webhook delivery and never reaches a handler.
         let payload: serde_json::Value = serde_json::from_slice(request.body()).map_err(|e| {
             WebhookError::PayloadParseError {
                 message: e.to_string(),
             }
         })?;
+        if !payload.is_object() {
+            return Err(WebhookError::PayloadParseError {
+                message: "Webhook body is not a JSON object".to_string(),
+            });
+        }
 
         // Step 4: Invoke handler
         handler.handle(context, payload).await
@@ -1779,6 +1786,51 @@ mod tests {
         }
 
         // Ensure handler was not invoked
+        assert!(!invoked.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn test_process_requires_a_json_object_body() {
+        let invoked = Arc::new(AtomicBool::new(false));
+        let mut registry = WebhookRegistry::new();
+        registry.add_registration(
+            WebhookRegistrationBuilder::new(
+                WebhookTopic::OrdersCreate,
+                WebhookDeliveryMethod::Http {
+                    uri: "https://example.com/webhooks/orders".to_string(),
+                },
+            )
+            .handler(TestHandler {
+                invoked: invoked.clone(),
+            })
+            .build(),
+        );
+
+        let config = ShopifyConfig::builder()
+            .api_key(ApiKey::new("key").unwrap())
+            .api_secret_key(ApiSecretKey::new("secret").unwrap())
+            .build()
+            .unwrap();
+
+        for body in ["[]", r#"[{"id": 1}]"#, r#""text""#, "42", "true", "null"] {
+            let hmac = compute_signature_base64(body.as_bytes(), "secret");
+            let request = WebhookRequest::new(
+                body.as_bytes().to_vec(),
+                hmac,
+                Some("orders/create".to_string()),
+                Some("shop.myshopify.com".to_string()),
+                None,
+                None,
+            );
+
+            match registry.process(&config, &request).await {
+                Err(WebhookError::PayloadParseError { message }) => {
+                    assert_eq!(message, "Webhook body is not a JSON object", "body: {body}");
+                }
+                other => panic!("Expected PayloadParseError for body {body}, got: {other:?}"),
+            }
+        }
+
         assert!(!invoked.load(Ordering::SeqCst));
     }
 

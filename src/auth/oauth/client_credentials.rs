@@ -58,8 +58,8 @@
 //! This implementation matches the Ruby SDK's `ShopifyAPI::Auth::ClientCredentials`:
 //! - File: `lib/shopify_sdk/auth/client_credentials.rb`
 
+use crate::auth::oauth::token_request::{access_token_url, request_access_token};
 use crate::auth::oauth::OAuthError;
-use crate::auth::session::AccessTokenResponse;
 use crate::auth::Session;
 use crate::config::{ShopDomain, ShopifyConfig};
 use serde::Serialize;
@@ -116,50 +116,22 @@ pub async fn exchange_client_credentials(
         return Err(OAuthError::NotPrivateApp);
     }
 
-    // Step 2: Build the token URL
-    let token_url = format!("https://{}/admin/oauth/access_token", shop.as_ref());
-
-    // Step 3: Create the request body
+    // Step 2: Create the request body
     let request_body = ClientCredentialsRequest {
         client_id: config.api_key().as_ref(),
         client_secret: config.api_secret_key().as_ref(),
         grant_type: CLIENT_CREDENTIALS_GRANT_TYPE,
     };
 
-    // Step 4: Send the POST request
-    let client = reqwest::Client::new();
-    let response = client
-        .post(&token_url)
-        .json(&request_body)
-        .send()
+    // Step 3: Request the access token
+    let token_response = request_access_token(&access_token_url(shop), &request_body)
         .await
         .map_err(|e| OAuthError::ClientCredentialsFailed {
-            status: 0,
-            message: format!("Network error: {e}"),
+            status: e.status,
+            message: e.message,
         })?;
 
-    let status = response.status().as_u16();
-
-    // Step 5: Handle error responses
-    if !response.status().is_success() {
-        let error_body = response.text().await.unwrap_or_default();
-        return Err(OAuthError::ClientCredentialsFailed {
-            status,
-            message: error_body,
-        });
-    }
-
-    // Step 6: Parse the successful response
-    let token_response: AccessTokenResponse =
-        response
-            .json()
-            .await
-            .map_err(|e| OAuthError::ClientCredentialsFailed {
-                status,
-                message: format!("Failed to parse token response: {e}"),
-            })?;
-
-    // Step 7: Create and return the session
+    // Step 4: Create and return the session
     let session = Session::from_access_token_response(shop.clone(), &token_response);
 
     Ok(session)
@@ -174,6 +146,7 @@ const _: fn() = || {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::session::AccessTokenResponse;
     use crate::config::{ApiKey, ApiSecretKey};
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};

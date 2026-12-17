@@ -59,8 +59,9 @@ impl StorefrontHttpClient {
         // Construct base path: /api/{version} (NOT /admin/api/{version})
         let base_path = format!("/api/{api_version}");
 
-        // Determine base URI - use api_host if configured, otherwise shop domain
-        let api_host = config.and_then(|c| c.host());
+        // Determine base URI - use api_host if configured, otherwise shop domain.
+        // Never the app's own `host`: requests carry the storefront token.
+        let api_host = config.and_then(ShopifyConfig::api_host);
         let default_shop_uri = || format!("https://{}", shop.as_ref());
         let base_uri = api_host.map_or_else(default_shop_uri, |host| {
             host.host_name()
@@ -456,5 +457,44 @@ mod tests {
         let user_agent = client.default_headers().get("User-Agent").unwrap();
         assert!(user_agent.starts_with("MyApp/1.0 | "));
         assert!(user_agent.contains("Shopify API Library"));
+    }
+
+    #[test]
+    fn test_app_host_is_never_used_as_api_host() {
+        use crate::config::{ApiKey, ApiSecretKey, HostUrl};
+
+        let shop = ShopDomain::new("my-store").unwrap();
+        let config = ShopifyConfig::builder()
+            .api_key(ApiKey::new("test-key").unwrap())
+            .api_secret_key(ApiSecretKey::new("test-secret").unwrap())
+            .host(HostUrl::new("https://myapp.example.com").unwrap())
+            .build()
+            .unwrap();
+
+        let client = StorefrontHttpClient::new(&shop, None, Some(&config), &ApiVersion::V2024_10);
+
+        assert_eq!(client.base_uri(), "https://my-store.myshopify.com");
+        assert!(client.default_headers().get("Host").is_none());
+    }
+
+    #[test]
+    fn test_api_host_overrides_base_uri_and_sets_host_header() {
+        use crate::config::{ApiKey, ApiSecretKey, HostUrl};
+
+        let shop = ShopDomain::new("my-store").unwrap();
+        let config = ShopifyConfig::builder()
+            .api_key(ApiKey::new("test-key").unwrap())
+            .api_secret_key(ApiSecretKey::new("test-secret").unwrap())
+            .api_host(HostUrl::new("https://shopify-proxy.internal").unwrap())
+            .build()
+            .unwrap();
+
+        let client = StorefrontHttpClient::new(&shop, None, Some(&config), &ApiVersion::V2024_10);
+
+        assert_eq!(client.base_uri(), "https://shopify-proxy.internal");
+        assert_eq!(
+            client.default_headers().get("Host"),
+            Some(&"my-store.myshopify.com".to_string())
+        );
     }
 }

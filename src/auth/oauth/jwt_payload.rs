@@ -35,7 +35,7 @@
 //! - JWT leeway: 10 seconds for time-based claims
 
 use crate::auth::oauth::OAuthError;
-use crate::config::ShopifyConfig;
+use crate::config::{ShopDomain, ShopifyConfig};
 use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
 use serde::Deserialize;
 
@@ -116,7 +116,7 @@ impl JwtPayload {
     /// use shopify_sdk::auth::oauth::jwt_payload::JwtPayload;
     ///
     /// let payload = JwtPayload::decode(session_token, &config)?;
-    /// println!("Shop: {}", payload.shop());
+    /// println!("Shop: {}", payload.admin_shop()?.as_ref());
     /// ```
     pub fn decode(token: &str, config: &ShopifyConfig) -> Result<Self, OAuthError> {
         // Try primary API secret key first
@@ -162,26 +162,55 @@ impl JwtPayload {
         Ok(token_data.claims)
     }
 
-    /// Returns the shop domain extracted from the `dest` claim.
+    /// Returns the shop this token grants Admin access to.
     ///
-    /// This strips the `https://` prefix from the destination URL.
+    /// Session tokens issued to checkout and customer account extensions are
+    /// signed with the same app secret as Admin session tokens, so a valid
+    /// signature alone does not make a token an Admin token. A token is
+    /// accepted only when its claims name a shop's admin:
+    ///
+    /// - `dest` is the shop's `https` origin, `https://{shop}.myshopify.com`,
+    ///   optionally followed by `/`
+    /// - `iss` is that shop's admin, `https://{shop}.myshopify.com/admin` or
+    ///   `{shop}.myshopify.com/admin`
+    ///
+    /// This matches the Admin session token check in the Ruby SDK (v16.4.1).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OAuthError::InvalidJwt`] if the token is not an Admin session
+    /// token for a valid shop domain.
     ///
     /// # Example
     ///
-    /// If `dest` is `https://my-store.myshopify.com`, this returns `my-store.myshopify.com`.
-    #[must_use]
-    #[allow(dead_code)] // Part of internal API, used in tests
-    pub fn shop(&self) -> &str {
-        self.dest
+    /// If `dest` is `https://my-store.myshopify.com` and `iss` is
+    /// `https://my-store.myshopify.com/admin`, this returns `my-store.myshopify.com`.
+    pub fn admin_shop(&self) -> Result<ShopDomain, OAuthError> {
+        let host = self
+            .dest
             .strip_prefix("https://")
-            .unwrap_or(self.dest.as_str())
+            .map(|origin| origin.strip_suffix('/').unwrap_or(origin));
+
+        host.filter(|host| {
+            self.iss == format!("https://{host}/admin") || self.iss == format!("{host}/admin")
+        })
+        // `ShopDomain::new` also trims and expands short names, so require
+        // that it accepted the host exactly as written.
+        .and_then(|host| {
+            ShopDomain::new(host)
+                .ok()
+                .filter(|shop| shop.as_ref().eq_ignore_ascii_case(host))
+        })
+        .ok_or_else(|| OAuthError::InvalidJwt {
+            reason: "Session token is not an Admin session token".to_string(),
+        })
     }
 
     /// Returns the Shopify user ID if this is an admin online session token.
     ///
     /// This returns `Some(user_id)` only when:
     /// 1. The `sub` claim is present and contains only digits
-    /// 2. The `iss` claim ends with `/admin` (indicating an admin session)
+    /// 2. The token is an Admin session token (see [`admin_shop`](Self::admin_shop))
     ///
     /// For offline tokens or non-admin contexts, this returns `None`.
     ///
@@ -211,9 +240,9 @@ impl JwtPayload {
         })
     }
 
-    /// Checks if the `iss` claim ends with `/admin`.
+    /// Checks if this is an Admin session token (see [`admin_shop`](Self::admin_shop)).
     fn is_admin_session_token(&self) -> bool {
-        self.iss.ends_with("/admin")
+        self.admin_shop().is_ok()
     }
 
     /// Checks if a string contains only ASCII digits.
@@ -367,20 +396,107 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_shop_method_extracts_domain_from_dest_claim() {
+    fn payload_with(iss: &str, dest: &str) -> JwtPayload {
         let secret = "test-secret-key";
         let config = create_test_config(secret);
-        let claims = create_valid_claims();
-        let token = encode_jwt(&claims, secret);
-
-        let payload = JwtPayload::decode(&token, &config).unwrap();
-
-        assert_eq!(payload.shop(), "test-shop.myshopify.com");
+        let mut claims = create_valid_claims();
+        claims.iss = iss.to_string();
+        claims.dest = dest.to_string();
+        JwtPayload::decode(&encode_jwt(&claims, secret), &config).unwrap()
     }
 
     #[test]
-    fn test_shopify_user_id_returns_some_for_numeric_sub_when_iss_ends_with_admin() {
+    fn test_admin_shop_extracts_shop_from_admin_session_token() {
+        let payload = payload_with(
+            "https://test-shop.myshopify.com/admin",
+            "https://test-shop.myshopify.com",
+        );
+
+        assert_eq!(
+            payload.admin_shop().unwrap(),
+            ShopDomain::new("test-shop").unwrap()
+        );
+    }
+
+    #[test]
+    fn test_admin_shop_accepts_supported_admin_claim_forms() {
+        for (iss, dest) in [
+            (
+                "test-shop.myshopify.com/admin",
+                "https://test-shop.myshopify.com",
+            ),
+            (
+                "https://test-shop.myshopify.com/admin",
+                "https://test-shop.myshopify.com/",
+            ),
+            (
+                "https://Test-Shop.myshopify.com/admin",
+                "https://Test-Shop.myshopify.com",
+            ),
+        ] {
+            let payload = payload_with(iss, dest);
+
+            assert_eq!(
+                payload.admin_shop().unwrap().as_ref(),
+                "test-shop.myshopify.com",
+                "iss: {iss}, dest: {dest}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_admin_shop_rejects_tokens_without_admin_claims() {
+        for (iss, dest) in [
+            // Issuer is not the shop's admin
+            (
+                "https://test-shop.myshopify.com/not-admin",
+                "https://test-shop.myshopify.com",
+            ),
+            (
+                "https://test-shop.myshopify.com",
+                "https://test-shop.myshopify.com",
+            ),
+            (
+                "https://other-shop.example/admin",
+                "https://test-shop.myshopify.com",
+            ),
+            (
+                "https://other-shop.myshopify.com/admin",
+                "https://test-shop.myshopify.com",
+            ),
+            // Destination is not a shop's https origin
+            (
+                "http://test-shop.myshopify.com/admin",
+                "http://test-shop.myshopify.com",
+            ),
+            (
+                "https://test-shop.myshopify.com/some-path/admin",
+                "https://test-shop.myshopify.com/some-path",
+            ),
+            ("test-shop.myshopify.com/admin", "test-shop.myshopify.com"),
+            // Destination is not a valid shop domain
+            ("https://example.com/admin", "https://example.com"),
+            ("https://test-shop/admin", "https://test-shop"),
+            (
+                "https://test-shop.myshopify.com /admin",
+                "https://test-shop.myshopify.com ",
+            ),
+            (
+                "https://user@test-shop.myshopify.com/admin",
+                "https://user@test-shop.myshopify.com",
+            ),
+        ] {
+            let payload = payload_with(iss, dest);
+
+            assert!(
+                matches!(payload.admin_shop(), Err(OAuthError::InvalidJwt { .. })),
+                "expected rejection for iss: {iss:?}, dest: {dest:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_shopify_user_id_returns_some_for_numeric_sub_in_admin_session_token() {
         let secret = "test-secret-key";
         let config = create_test_config(secret);
         let mut claims = create_valid_claims();
@@ -413,6 +529,20 @@ mod tests {
         let config = create_test_config(secret);
         let mut claims = create_valid_claims();
         claims.iss = "https://test-shop.myshopify.com".to_string(); // No /admin suffix
+        claims.sub = Some("12345".to_string());
+        let token = encode_jwt(&claims, secret);
+
+        let payload = JwtPayload::decode(&token, &config).unwrap();
+
+        assert_eq!(payload.shopify_user_id(), None);
+    }
+
+    #[test]
+    fn test_shopify_user_id_returns_none_when_iss_is_another_shops_admin() {
+        let secret = "test-secret-key";
+        let config = create_test_config(secret);
+        let mut claims = create_valid_claims();
+        claims.iss = "https://other-shop.myshopify.com/admin".to_string();
         claims.sub = Some("12345".to_string());
         let token = encode_jwt(&claims, secret);
 

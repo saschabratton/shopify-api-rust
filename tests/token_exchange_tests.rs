@@ -378,11 +378,11 @@ async fn test_not_embedded_app_error() {
     );
 }
 
-/// Additional test: JWT without /admin suffix in iss is still valid
+/// Additional test: a JWT whose `iss` is not the shop's admin is rejected
 #[tokio::test]
-async fn test_jwt_without_admin_suffix() {
-    // This tests that JWT validation still passes without /admin suffix,
-    // even though shopify_user_id() would return None
+async fn test_jwt_without_admin_issuer_is_rejected() {
+    // Session tokens from checkout and customer account extensions are signed
+    // with the same secret, so only an Admin session token may be exchanged.
     let api_key = "test-api-key";
     let secret = "test-secret-key";
     let shop_domain = "test-shop.myshopify.com";
@@ -390,14 +390,32 @@ async fn test_jwt_without_admin_suffix() {
     let config = create_embedded_config(api_key, secret);
     let shop = ShopDomain::new("test-shop").unwrap();
 
-    // Create JWT WITHOUT /admin suffix (should still be valid)
+    // Create JWT WITHOUT /admin suffix in its issuer
     let session_token = create_test_jwt(shop_domain, api_key, secret, Some("12345"), false);
 
     let result = exchange_offline_token(&config, &shop, &session_token).await;
 
-    // Should fail at HTTP level (JWT is valid)
     assert!(
-        matches!(result, Err(OAuthError::TokenExchangeFailed { .. })),
-        "Expected TokenExchangeFailed, JWT should still be valid"
+        matches!(result, Err(OAuthError::InvalidJwt { .. })),
+        "Expected InvalidJwt for a token that is not an Admin session token"
+    );
+}
+
+/// Additional test: a JWT issued for another shop cannot be exchanged
+#[tokio::test]
+async fn test_jwt_for_another_shop_is_rejected() {
+    let api_key = "test-api-key";
+    let secret = "test-secret-key";
+
+    let config = create_embedded_config(api_key, secret);
+    let shop = ShopDomain::new("test-shop").unwrap();
+
+    let session_token = create_test_jwt("other-shop.myshopify.com", api_key, secret, None, true);
+
+    let result = exchange_offline_token(&config, &shop, &session_token).await;
+
+    assert!(
+        matches!(result, Err(OAuthError::InvalidJwt { .. })),
+        "Expected InvalidJwt for a token issued for another shop"
     );
 }

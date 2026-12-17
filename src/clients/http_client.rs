@@ -124,8 +124,9 @@ impl HttpClient {
     ) -> Self {
         let base_path = base_path.into();
 
-        // Determine base URI - use api_host if configured, otherwise session.shop
-        let api_host = config.and_then(|c| c.host());
+        // Determine base URI - use api_host if configured, otherwise session.shop.
+        // Never the app's own `host`: requests carry the session's access token.
+        let api_host = config.and_then(ShopifyConfig::api_host);
         let default_shop_uri = || format!("https://{}", session.shop.as_ref());
         let base_uri = api_host.map_or_else(default_shop_uri, |host| {
             host.host_name()
@@ -415,7 +416,7 @@ impl HttpClient {
 mod tests {
     use super::*;
     use crate::auth::AuthScopes;
-    use crate::config::{ApiKey, ApiSecretKey, ShopDomain};
+    use crate::config::{ApiKey, ApiSecretKey, HostUrl, ShopDomain};
 
     fn create_test_session() -> Session {
         Session::new(
@@ -516,5 +517,41 @@ mod tests {
         let user_agent = client.default_headers().get("User-Agent").unwrap();
         assert!(user_agent.starts_with("MyApp/1.0 | "));
         assert!(user_agent.contains("Shopify API Library"));
+    }
+
+    #[test]
+    fn test_app_host_is_never_used_as_api_host() {
+        let session = create_test_session();
+        let config = ShopifyConfig::builder()
+            .api_key(ApiKey::new("test-key").unwrap())
+            .api_secret_key(ApiSecretKey::new("test-secret").unwrap())
+            .host(HostUrl::new("https://myapp.example.com").unwrap())
+            .build()
+            .unwrap();
+
+        let client = HttpClient::new("/admin/api/2024-10", &session, Some(&config));
+
+        assert_eq!(client.base_uri(), "https://test-shop.myshopify.com");
+        assert!(client.default_headers().get("Host").is_none());
+    }
+
+    #[test]
+    fn test_api_host_overrides_base_uri_and_sets_host_header() {
+        let session = create_test_session();
+        let config = ShopifyConfig::builder()
+            .api_key(ApiKey::new("test-key").unwrap())
+            .api_secret_key(ApiSecretKey::new("test-secret").unwrap())
+            .host(HostUrl::new("https://myapp.example.com").unwrap())
+            .api_host(HostUrl::new("https://shopify-proxy.internal").unwrap())
+            .build()
+            .unwrap();
+
+        let client = HttpClient::new("/admin/api/2024-10", &session, Some(&config));
+
+        assert_eq!(client.base_uri(), "https://shopify-proxy.internal");
+        assert_eq!(
+            client.default_headers().get("Host"),
+            Some(&"test-shop.myshopify.com".to_string())
+        );
     }
 }

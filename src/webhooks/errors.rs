@@ -12,7 +12,7 @@
 //! - [`WebhookError::ShopifyError`]: For userErrors in GraphQL responses
 //! - [`WebhookError::InvalidHmac`]: When webhook signature verification fails
 //! - [`WebhookError::NoHandlerForTopic`]: When no handler is registered for a topic
-//! - [`WebhookError::PayloadParseError`]: When webhook payload JSON parsing fails
+//! - [`WebhookError::PayloadParseError`]: When the webhook payload is not a JSON object
 //!
 //! # Example
 //!
@@ -115,7 +115,7 @@ pub enum WebhookError {
     /// Webhook payload parsing failed.
     ///
     /// This error occurs when the webhook request body cannot be parsed
-    /// as valid JSON.
+    /// as valid JSON, or is valid JSON but not an object.
     #[error("Failed to parse webhook payload: {message}")]
     PayloadParseError {
         /// The error message from the JSON parser.

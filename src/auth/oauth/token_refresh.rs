@@ -66,8 +66,8 @@
 //! - `ShopifyAPI::Auth::TokenExchange.migrate_to_expiring_token`
 
 use super::token_exchange::RequestedTokenType;
+use super::token_request::{access_token_url, request_access_token, TokenRequestError};
 use crate::auth::oauth::OAuthError;
-use crate::auth::session::AccessTokenResponse;
 use crate::auth::Session;
 use crate::config::{ShopDomain, ShopifyConfig};
 use serde::Serialize;
@@ -138,9 +138,6 @@ pub async fn refresh_access_token(
     shop: &ShopDomain,
     refresh_token: &str,
 ) -> Result<Session, OAuthError> {
-    // Build the token URL
-    let token_url = format!("https://{}/admin/oauth/access_token", shop.as_ref());
-
     // Create the request body
     let request_body = TokenRefreshRequest {
         client_id: config.api_key().as_ref(),
@@ -149,38 +146,10 @@ pub async fn refresh_access_token(
         refresh_token,
     };
 
-    // Send the POST request
-    let client = reqwest::Client::new();
-    let response = client
-        .post(&token_url)
-        .json(&request_body)
-        .send()
+    // Request the access token
+    let token_response = request_access_token(&access_token_url(shop), &request_body)
         .await
-        .map_err(|e| OAuthError::TokenRefreshFailed {
-            status: 0,
-            message: format!("Network error: {e}"),
-        })?;
-
-    let status = response.status().as_u16();
-
-    // Handle error responses
-    if !response.status().is_success() {
-        let error_body = response.text().await.unwrap_or_default();
-        return Err(OAuthError::TokenRefreshFailed {
-            status,
-            message: error_body,
-        });
-    }
-
-    // Parse the successful response
-    let token_response: AccessTokenResponse =
-        response
-            .json()
-            .await
-            .map_err(|e| OAuthError::TokenRefreshFailed {
-                status,
-                message: format!("Failed to parse token response: {e}"),
-            })?;
+        .map_err(token_refresh_failed)?;
 
     // Create and return the session
     let session = Session::from_access_token_response(shop.clone(), &token_response);
@@ -234,9 +203,6 @@ pub async fn migrate_to_expiring_token(
     shop: &ShopDomain,
     access_token: &str,
 ) -> Result<Session, OAuthError> {
-    // Build the token URL
-    let token_url = format!("https://{}/admin/oauth/access_token", shop.as_ref());
-
     // Use offline access token URN for both subject and requested token types
     // This matches the Ruby SDK behavior for migration
     let offline_token_urn = RequestedTokenType::OfflineAccessToken.as_urn();
@@ -252,43 +218,23 @@ pub async fn migrate_to_expiring_token(
         expiring: "1",
     };
 
-    // Send the POST request
-    let client = reqwest::Client::new();
-    let response = client
-        .post(&token_url)
-        .json(&request_body)
-        .send()
+    // Request the access token
+    let token_response = request_access_token(&access_token_url(shop), &request_body)
         .await
-        .map_err(|e| OAuthError::TokenRefreshFailed {
-            status: 0,
-            message: format!("Network error: {e}"),
-        })?;
-
-    let status = response.status().as_u16();
-
-    // Handle error responses
-    if !response.status().is_success() {
-        let error_body = response.text().await.unwrap_or_default();
-        return Err(OAuthError::TokenRefreshFailed {
-            status,
-            message: error_body,
-        });
-    }
-
-    // Parse the successful response
-    let token_response: AccessTokenResponse =
-        response
-            .json()
-            .await
-            .map_err(|e| OAuthError::TokenRefreshFailed {
-                status,
-                message: format!("Failed to parse token response: {e}"),
-            })?;
+        .map_err(token_refresh_failed)?;
 
     // Create and return the session
     let session = Session::from_access_token_response(shop.clone(), &token_response);
 
     Ok(session)
+}
+
+/// Maps a failed token request into [`OAuthError::TokenRefreshFailed`].
+fn token_refresh_failed(error: TokenRequestError) -> OAuthError {
+    OAuthError::TokenRefreshFailed {
+        status: error.status,
+        message: error.message,
+    }
 }
 
 // Verify types are Send + Sync at compile time
@@ -301,6 +247,7 @@ const _: fn() = || {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::session::AccessTokenResponse;
     use crate::config::{ApiKey, ApiSecretKey};
 
     fn create_config() -> ShopifyConfig {

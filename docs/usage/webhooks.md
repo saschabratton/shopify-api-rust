@@ -399,7 +399,7 @@ fn handle_webhook_error(error: WebhookError) {
             // No handler configured for topic
         }
         WebhookError::PayloadParseError { message } => {
-            // Failed to parse webhook body as JSON
+            // Webhook body is not a JSON object
         }
         _ => {
             // Other errors

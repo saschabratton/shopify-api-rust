@@ -105,6 +105,17 @@ println!("Access token: {}", session.access_token);
 
 > **Tip:** Store offline tokens for webhook processing and background jobs. They don't expire unless you're using the expiring tokens feature.
 
+### Session Token Validation
+
+Before exchanging a session token, the SDK checks that it:
+
+- is signed with your API secret key (or `old_api_secret_key`) and has not expired
+- names your API key as its audience (`aud`)
+- is an Admin session token: its `dest` is the shop's `https` origin and its `iss` is that shop's admin (`https://{shop}.myshopify.com/admin`). Session tokens issued to checkout and customer account extensions are signed with the same secret but are rejected.
+- was issued for the `shop` you pass in
+
+A token that fails any of these checks returns `OAuthError::InvalidJwt` without contacting Shopify. Shopify rejecting the token during the exchange (`invalid_subject_token` or `invalid_identity_session`) also returns `OAuthError::InvalidJwt`. In every case, ask App Bridge for a new session token.
+
 ## Authorization Code Grant
 
 The authorization code flow is used for standalone apps and initial app installation. It involves redirecting the user to Shopify and back to your app.
@@ -297,23 +308,14 @@ match exchange_online_token(&config, &shop, session_token).await {
     Ok(session) => {
         println!("Success: {}", session.access_token);
     }
-    Err(OAuthError::InvalidSessionToken { reason }) => {
+    Err(OAuthError::InvalidJwt { reason }) => {
         println!("Invalid session token: {}", reason);
     }
     Err(OAuthError::NotEmbeddedApp) => {
         println!("Token exchange requires is_embedded(true)");
     }
-    Err(OAuthError::HmacValidationFailed) => {
-        println!("HMAC signature validation failed");
-    }
-    Err(OAuthError::StateMismatch) => {
-        println!("OAuth state doesn't match stored state");
-    }
-    Err(OAuthError::HttpError(e)) => {
-        println!("HTTP error during OAuth: {}", e);
-    }
-    Err(OAuthError::TokenExchangeFailed { message }) => {
-        println!("Token exchange failed: {}", message);
+    Err(OAuthError::TokenExchangeFailed { status, message }) => {
+        println!("Token exchange failed with status {}: {}", status, message);
     }
     Err(e) => {
         println!("Other OAuth error: {}", e);
@@ -326,12 +328,12 @@ match exchange_online_token(&config, &shop, session_token).await {
 | Error | Cause | Solution |
 |-------|-------|----------|
 | `NotEmbeddedApp` | Token exchange with `is_embedded(false)` | Set `is_embedded(true)` |
-| `IsEmbeddedApp` | Client credentials with `is_embedded(true)` | Set `is_embedded(false)` |
-| `InvalidSessionToken` | Malformed or expired JWT | Request a new session token from App Bridge |
-| `HmacValidationFailed` | Invalid HMAC signature | Check API secret key, possible tampering |
+| `NotPrivateApp` | Client credentials with `is_embedded(true)` | Set `is_embedded(false)` |
+| `InvalidJwt` | Session token is malformed, expired, not an Admin session token, issued for another shop, or rejected by Shopify | Request a new session token from App Bridge |
+| `InvalidHmac` | Invalid HMAC signature | Check API secret key, possible tampering |
 | `StateMismatch` | CSRF check failed | State expired or was modified |
-| `HostNotConfigured` | Missing host URL | Set `host()` in config |
-| `TokenExchangeFailed` | Shopify rejected the request | Check credentials and permissions |
+| `MissingHostConfig` | Missing host URL | Set `host()` in config |
+| `TokenExchangeFailed` | Shopify rejected the request, or its token endpoint redirected | Check credentials and permissions |
 
 ## Security Features
 
@@ -341,7 +343,8 @@ The SDK includes several security features:
 - **CSRF Protection** - State parameter prevents cross-site request forgery
 - **Constant-Time Comparison** - Prevents timing attacks on sensitive comparisons
 - **Key Rotation** - Configure `old_api_secret_key` for seamless key rotation
-- **JWT Validation** - Session tokens are validated before exchange
+- **JWT Validation** - Session tokens are validated before exchange, including that they are Admin session tokens for the requested shop
+- **No Redirects for Credentials** - Requests that carry your API secret key never follow redirects, so a redirect cannot forward the secret to another host
 
 ```rust
 // Key rotation example
