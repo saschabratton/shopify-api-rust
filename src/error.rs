@@ -63,7 +63,7 @@ pub enum ConfigError {
     },
 
     /// Host URL is invalid.
-    #[error("Invalid host URL '{url}'. Please provide a valid URL with scheme (e.g., 'https://myapp.example.com').")]
+    #[error("Invalid host URL '{url}'. Please provide a valid URL with scheme and host, and no username or password (e.g., 'https://myapp.example.com').")]
     InvalidHostUrl {
         /// The invalid URL that was provided.
         url: String,

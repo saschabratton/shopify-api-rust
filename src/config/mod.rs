@@ -401,7 +401,9 @@ impl ShopifyConfigBuilder {
     /// it for every request and tunnel TLS through it, so the proxy never sees
     /// credentials.
     ///
-    /// Only the host name of the URL is used, and requests always use `https`.
+    /// Only the host name and port of the URL are used, and requests always use
+    /// `https`: `http://gateway.internal:8080` sends them to
+    /// `https://gateway.internal:8080`.
     ///
     /// # Example
     ///

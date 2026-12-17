@@ -4,7 +4,7 @@
 //! API and the OAuth access token requests) is routed by [`ShopEndpoint`], so
 //! they all honor [`ShopifyConfig::api_host`] the same way.
 
-use crate::config::{HostUrl, ShopDomain, ShopifyConfig};
+use crate::config::{ShopDomain, ShopifyConfig};
 
 /// The base URI and `Host` header for requests to a shop.
 ///
@@ -14,7 +14,8 @@ use crate::config::{HostUrl, ShopDomain, ShopifyConfig};
 /// these requests carry access tokens and the API secret key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShopEndpoint {
-    /// `https://{api_host or shop domain}`, without a trailing slash.
+    /// `https://{api_host host and port, or shop domain}`, without a trailing
+    /// slash.
     pub base_uri: String,
     /// The shop's domain, to send as the `Host` header when the request goes
     /// to the `api_host`.
@@ -24,26 +25,23 @@ pub struct ShopEndpoint {
 impl ShopEndpoint {
     /// Returns where requests for `shop` are sent under `config`.
     pub fn new(shop: &ShopDomain, config: Option<&ShopifyConfig>) -> Self {
-        config
-            .and_then(ShopifyConfig::api_host)
-            .and_then(HostUrl::host_name)
-            .map_or_else(
-                || Self {
-                    base_uri: format!("https://{}", shop.as_ref()),
-                    host_header: None,
-                },
-                |api_host| Self {
-                    base_uri: format!("https://{api_host}"),
-                    host_header: Some(shop.as_ref().to_string()),
-                },
-            )
+        config.and_then(ShopifyConfig::api_host).map_or_else(
+            || Self {
+                base_uri: format!("https://{}", shop.as_ref()),
+                host_header: None,
+            },
+            |api_host| Self {
+                base_uri: format!("https://{}", api_host.authority()),
+                host_header: Some(shop.as_ref().to_string()),
+            },
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{ApiKey, ApiSecretKey};
+    use crate::config::{ApiKey, ApiSecretKey, HostUrl};
 
     fn config(host: Option<&str>, api_host: Option<&str>) -> ShopifyConfig {
         let mut builder = ShopifyConfig::builder()
@@ -100,5 +98,37 @@ mod tests {
                 host_header: Some("my-store.myshopify.com".to_string()),
             }
         );
+    }
+
+    #[test]
+    fn test_requests_go_to_the_api_host_port_over_https() {
+        for (api_host, base_uri) in [
+            (
+                "https://shopify-proxy.internal:8443",
+                "https://shopify-proxy.internal:8443",
+            ),
+            (
+                "http://shopify-proxy.internal:8080/",
+                "https://shopify-proxy.internal:8080",
+            ),
+            (
+                "https://shopify-proxy.internal:443",
+                "https://shopify-proxy.internal",
+            ),
+            (
+                "http://shopify-proxy.internal",
+                "https://shopify-proxy.internal",
+            ),
+            ("https://[::1]:8443", "https://[::1]:8443"),
+            ("https://[::1]", "https://[::1]"),
+        ] {
+            let config = config(None, Some(api_host));
+
+            assert_eq!(
+                ShopEndpoint::new(&shop(), Some(&config)).base_uri,
+                base_uri,
+                "api_host {api_host}"
+            );
+        }
     }
 }
