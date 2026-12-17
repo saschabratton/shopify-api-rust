@@ -17,13 +17,16 @@
 //!
 //! Redirects are never followed. On a `307` or `308`, an HTTP client resends
 //! the request body, client secret included, to the redirect target. A
-//! redirect response is returned as an error naming its status and target.
+//! redirect response is returned as an error naming its status and the
+//! target's origin. The rest of the target is left out of the error, since a
+//! sign-in or signed URL may carry credentials in it.
 
 use crate::auth::session::AccessTokenResponse;
 use crate::clients::ShopEndpoint;
 use crate::config::{ShopDomain, ShopifyConfig};
-use reqwest::header::{HOST, LOCATION};
+use reqwest::header::{HeaderValue, HOST, LOCATION};
 use reqwest::redirect::Policy;
+use reqwest::Url;
 use serde::Serialize;
 
 /// Path of a shop's OAuth access token endpoint.
@@ -46,6 +49,26 @@ fn access_token_url(endpoint: &ShopEndpoint) -> String {
     format!("{}{ACCESS_TOKEN_PATH}", endpoint.base_uri)
 }
 
+/// Describes the target of a redirect from `request_url` for an error
+/// message.
+///
+/// Only the target's origin (scheme, host and port) is kept: its userinfo,
+/// path, query and fragment may carry credentials. A relative `location` is
+/// resolved against `request_url`.
+fn redirect_target(request_url: &Url, location: Option<&HeaderValue>) -> String {
+    let Some(location) = location else {
+        return "<no location>".to_string();
+    };
+    let origin = std::str::from_utf8(location.as_bytes())
+        .ok()
+        .and_then(|location| request_url.join(location).ok())
+        .map(|target| target.origin());
+    match origin {
+        Some(origin) if origin.is_tuple() => origin.ascii_serialization(),
+        _ => "<unrecognized location>".to_string(),
+    }
+}
+
 /// Posts `body` as JSON to `shop`'s access token endpoint and parses the
 /// access token response.
 ///
@@ -56,7 +79,8 @@ fn access_token_url(endpoint: &ShopEndpoint) -> String {
 ///
 /// Returns a [`TokenRequestError`] with:
 /// - status `0` if the HTTP client cannot be built or no response is received
-/// - the response status and a message naming the target for a redirect
+/// - the response status and a message naming the target's origin for a
+///   redirect
 /// - the response status and body for any other non-success response
 /// - the response status if a success response cannot be parsed
 pub(super) async fn request_access_token<B>(
@@ -103,11 +127,7 @@ where
     let status = response.status();
 
     if status.is_redirection() {
-        let target = response
-            .headers()
-            .get(LOCATION)
-            .and_then(|location| location.to_str().ok())
-            .unwrap_or("<no location>");
+        let target = redirect_target(response.url(), response.headers().get(LOCATION));
         return Err(TokenRequestError {
             status: status.as_u16(),
             message: format!(
@@ -249,11 +269,44 @@ mod tests {
         assert_eq!(response.scope, "read_products");
     }
 
+    #[test]
+    fn test_redirect_target_is_reduced_to_its_origin() {
+        let request_url = Url::parse("https://proxy.internal/admin/oauth/access_token").unwrap();
+        let cases = [
+            (
+                "https://user:pass@sso.example.com/login?token=secret#frag",
+                "https://sso.example.com",
+            ),
+            (
+                "https://sso.example.com:8443/signed?sig=secret",
+                "https://sso.example.com:8443",
+            ),
+            ("/login?token=secret", "https://proxy.internal"),
+            ("//other.example/path?sig=secret", "https://other.example"),
+            (
+                "https://sso.example.com/ünïcode?sig=secret",
+                "https://sso.example.com",
+            ),
+            ("http://[invalid", "<unrecognized location>"),
+            ("mailto:someone@example.com", "<unrecognized location>"),
+        ];
+
+        for (location, expected) in cases {
+            let location = HeaderValue::from_bytes(location.as_bytes()).unwrap();
+            assert_eq!(
+                redirect_target(&request_url, Some(&location)),
+                expected,
+                "for location {location:?}"
+            );
+        }
+        assert_eq!(redirect_target(&request_url, None), "<no location>");
+    }
+
     #[tokio::test]
     async fn test_redirects_are_not_followed() {
         for status in [301, 302, 303, 307, 308] {
             let server = MockServer::start().await;
-            let target = format!("{}/elsewhere", server.uri());
+            let target = format!("{}/elsewhere?token=leaked#leaked", server.uri());
             Mock::given(method("POST"))
                 .and(path(TOKEN_PATH))
                 .respond_with(
@@ -275,8 +328,13 @@ mod tests {
 
             assert_eq!(error.status, status);
             assert!(
-                error.message.contains(&target),
-                "expected the message to name the redirect target, got: {}",
+                error.message.contains(&server.uri()),
+                "expected the message to name the redirect target's origin, got: {}",
+                error.message
+            );
+            assert!(
+                !error.message.contains("/elsewhere") && !error.message.contains("leaked"),
+                "expected the message to omit the rest of the redirect target, got: {}",
                 error.message
             );
         }
