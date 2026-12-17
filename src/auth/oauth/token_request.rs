@@ -91,29 +91,37 @@ pub(super) async fn request_access_token<B>(
 where
     B: Serialize + Sync + ?Sized,
 {
-    post_token_request(&ShopEndpoint::new(shop, Some(config)), body).await
+    let endpoint = ShopEndpoint::new(shop, Some(config));
+    let client = client_builder(&endpoint)
+        .build()
+        .map_err(|e| TokenRequestError {
+            status: 0,
+            message: format!("Failed to build HTTP client: {e}"),
+        })?;
+    post_token_request(&client, &endpoint, body).await
 }
 
-/// Posts `body` as JSON to the access token endpoint at `endpoint` and parses
-/// the access token response.
+/// Returns a builder for the HTTP client that sends access token requests to
+/// `endpoint`: the endpoint's protocol settings, and redirects never followed.
+///
+/// Tests build their client from this too, adding only `no_proxy()`, so they
+/// exercise the configuration production uses.
+fn client_builder(endpoint: &ShopEndpoint) -> reqwest::ClientBuilder {
+    endpoint.client_builder().redirect(Policy::none())
+}
+
+/// Posts `body` as JSON with `client` to the access token endpoint at
+/// `endpoint` and parses the access token response.
 ///
 /// See [`request_access_token`] for the errors.
 async fn post_token_request<B>(
+    client: &reqwest::Client,
     endpoint: &ShopEndpoint,
     body: &B,
 ) -> Result<AccessTokenResponse, TokenRequestError>
 where
     B: Serialize + Sync + ?Sized,
 {
-    let client = endpoint
-        .client_builder()
-        .redirect(Policy::none())
-        .build()
-        .map_err(|e| TokenRequestError {
-            status: 0,
-            message: format!("Failed to build HTTP client: {e}"),
-        })?;
-
     let mut request = client.post(access_token_url(endpoint)).json(body);
     if let Some(host) = &endpoint.host_header {
         request = request.header(HOST, host);
@@ -170,6 +178,14 @@ mod tests {
         serde_json::json!({ "client_id": "key", "client_secret": "secret" })
     }
 
+    /// Posts a token request with the production client, minus system proxy
+    /// settings, so an `HTTP_PROXY` or `ALL_PROXY` in the environment cannot
+    /// divert requests meant for a loopback test server.
+    async fn post(endpoint: &ShopEndpoint) -> Result<AccessTokenResponse, TokenRequestError> {
+        let client = client_builder(endpoint).no_proxy().build().unwrap();
+        post_token_request(&client, endpoint, &request_body()).await
+    }
+
     fn config(api_host: Option<&str>) -> ShopifyConfig {
         let mut builder = ShopifyConfig::builder()
             .api_key(ApiKey::new("key").unwrap())
@@ -223,12 +239,9 @@ mod tests {
             .mount(&server)
             .await;
 
-        let response = post_token_request(
-            &endpoint(server.uri(), Some("my-store.myshopify.com")),
-            &request_body(),
-        )
-        .await
-        .unwrap();
+        let response = post(&endpoint(server.uri(), Some("my-store.myshopify.com")))
+            .await
+            .unwrap();
 
         assert_eq!(response.access_token, "shpat_token");
     }
@@ -236,11 +249,7 @@ mod tests {
     #[tokio::test]
     async fn test_host_header_requests_only_offer_http1() {
         let client_hello = capture_client_hello(|url| async move {
-            post_token_request(
-                &endpoint(url, Some("my-store.myshopify.com")),
-                &request_body(),
-            )
-            .await
+            post(&endpoint(url, Some("my-store.myshopify.com"))).await
         })
         .await;
 
@@ -261,9 +270,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let response = post_token_request(&endpoint(server.uri(), None), &request_body())
-            .await
-            .unwrap();
+        let response = post(&endpoint(server.uri(), None)).await.unwrap();
 
         assert_eq!(response.access_token, "shpat_token");
         assert_eq!(response.scope, "read_products");
@@ -322,9 +329,7 @@ mod tests {
                 .mount(&server)
                 .await;
 
-            let error = post_token_request(&endpoint(server.uri(), None), &request_body())
-                .await
-                .unwrap_err();
+            let error = post(&endpoint(server.uri(), None)).await.unwrap_err();
 
             assert_eq!(error.status, status);
             assert!(
@@ -351,9 +356,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let error = post_token_request(&endpoint(server.uri(), None), &request_body())
-            .await
-            .unwrap_err();
+        let error = post(&endpoint(server.uri(), None)).await.unwrap_err();
 
         assert_eq!(
             error,
@@ -373,9 +376,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let error = post_token_request(&endpoint(server.uri(), None), &request_body())
-            .await
-            .unwrap_err();
+        let error = post(&endpoint(server.uri(), None)).await.unwrap_err();
 
         assert_eq!(error.status, 200);
         assert!(error.message.starts_with("Failed to parse token response"));
@@ -384,7 +385,7 @@ mod tests {
     #[tokio::test]
     async fn test_network_error_has_status_zero() {
         // Nothing listens on port 1.
-        let error = post_token_request(&endpoint("http://127.0.0.1:1", None), &request_body())
+        let error = post(&endpoint("http://127.0.0.1:1", None))
             .await
             .unwrap_err();
 
